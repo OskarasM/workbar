@@ -1,0 +1,29 @@
+name: newest Claude Code
+
+# Once a week, the same checks against the newest Claude Code release, so a change that breaks
+# workbar shows up here as a failed run (GitHub emails the repository owner) before it shows up in use.
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+jobs:
+  validate-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the newest Claude Code
+        run: npm install -g @anthropic-ai/claude-code@latest
+      - name: Version
+        run: claude --version
+      - name: Validate
+        run: claude plugin validate .
+      - name: Test
+        run: claude plugin test .

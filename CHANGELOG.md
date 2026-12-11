@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.6.0 (2026-12-11)
+
+Part of Claude Code itself, a bar that never gets stuck, and time left that knows how fast your machine is today. Needs Claude Code 2.1.341.
+
+- Native look: no frame of its own, indented under Claude Code's own lines. In the terminal the plan is one light line (the step, a thin bar, % done, time left) with every step named below it; the desktop app draws Claude Code's own progress bar. The current step is in Claude's colour, not bold. The status line no longer repeats the plan while the band and spinner show it, the spinner line names the step Claude is on ("Step 3/7: Fix the band…"), each subagent's row in Claude Code's agent list gains its step and tool count, and the line that closes a turn ("Baked for 4m 12s") adds how the plan went. Between tasks the band shows only when there is something to do.
+- Never stuck: whether Claude is working, waiting on you or idle now comes from Claude Code itself (`session.state` and the band's own `isWorking`), and agents are checked against Claude Code's agent list. A reload, an interrupted run or a missed event can no longer leave the band hidden behind an old question, a turn showing as running, or an agent "running" for ever.
+- Fix: a changed plan sent without `done` kept the old plan's count (a new 7-step plan showed step 5). It now keeps only the finished steps the new list still names.
+- Time left allows for speed: model time and local commands (tests, builds) are counted apart. A short benchmark at the start of a turn spots a machine running slower than usual (a battery-saver power plan reads about ×1.7), and Claude's reply pace is compared with its usual per model; the estimate stretches only the part each one affects, and the band says when either runs slow. No speed tests or network calls.
+- Known commands: a test or build run of 10 s or more is remembered per project (`npm test`, `cargo build`), so while one runs the band says "usually ~2m 10s here" and the time left never undercuts it.
+- Calibration now learns at usual speed (`calib3`, seeded from `calib2`), so a slow day doesn't skew later estimates. `/workbar` shows a likely range beside the time left.
+- The prompt cache countdown and cold-cache hold use what Claude Code reports (`promptCache`), not a guess from your plan type. `/workbar` names the likely cause of the last cache miss.
+- `/workbar` shows much more per agent: model and effort, tokens and share of its window, cost, last actions and a token trend, plus the run's split between model time, local commands and other work.
+- Alerts: an approval alerts after 10 s unanswered (not at once), from Claude Code's own waiting state, which also works where an organization manages Claude Code. Activity markers follow that state too, so a background agent still running keeps the marker on busy.
+- Fix: after a `/compact`, a message could still be held as if the chat were its old size (found after 35 manual compactions in past chats, sometimes on the very first message). Claude Code did not always report the compaction to workbar. Before holding a message workbar now checks the transcript itself (far fewer rows, or only a summary, means it was compacted), and between replies it notices a compaction from the transcript's newest row. When the transcript can't be read, nothing is held. Compactions are now logged, to find the cause.
+- Stays safe as Claude Code changes: it reads Claude Code's version at start. On a newer one than tested everything runs; on one older than 2.1.341 it says so plainly and pauses only the message hold. Each part (band, spinner, agent rows, turn recap, pane, message hold, activity files, tracking) fails on its own: a part that fails 5 times within 10 minutes switches off for that session with one plain line, and the rest keeps running. A failing hook never blocks a message.
+- A short problem log (`workbar.log` in the data folder Claude Code keeps for workbar; the path is in `/workbar`), also written to Claude Code's debug log.
+- Activity markers: `waiting` while Claude needs you (so a sleep script need not wait for an approval nobody can give), the time renewed every minute while busy (so a file left by a killed session reads as stale), and a plain line when the activity folder is missing, rechecked every 5 minutes. The file format is in the README (Settings).
+- CI also runs weekly against the newest Claude Code release.
+- A compaction Claude Code makes by itself (including its idle compaction of big chats) is named as its own.
+- Removed, now that Claude Code does it: the usage-limit Log in button, the shared limit file and the pause before each request (Claude Code has its own usage-limit menu and continues by itself after a reset); the todo and task-list fallback (current models no longer have those tools); the band's own subagent rows (they live in Claude Code's agent list now).
+- Code split into `register.tsx` (hooks), `ui.tsx` (drawing), `timing.ts` (estimates and speed), `guard.ts` (version and switch-off rules) and `lib.ts` (formatting and layout), with 70 tests.
+
 ## 0.5.0 (2026-10-19)
 
 A bar that keeps up, honest time left again, and one usage limit for every chat.

@@ -10,7 +10,7 @@
     {
       "name": "workbar",
       "source": "./",
-      "description": "Shows how far along Claude is and when it will really be done, what it is waiting on, and when a chat is getting too big or going cold. Small, close to zero tokens, terminal and desktop app."
+      "description": "Shows how far along Claude is and when it will really be done, allowing for how fast your machine and Claude's replies run today; what it is waiting on; and when a chat is getting too big or going cold. Drawn inside Claude Code's own spinner, agent list and progress bar. Close to zero tokens."
     }
   ]
 }

@@ -1,7 +1,7 @@
 {
   "name": "workbar",
-  "version": "0.5.0",
-  "description": "Shows how far along Claude is and when it will really be done, what it is waiting on, and when a chat is getting too big or going cold. Small, close to zero tokens, terminal and desktop app.",
+  "version": "0.6.0",
+  "description": "Shows how far along Claude is and when it will really be done, allowing for how fast your machine and Claude's replies run today; what it is waiting on; and when a chat is getting too big or going cold. Drawn inside Claude Code's own spinner, agent list and progress bar. Close to zero tokens.",
   "author": {
     "name": "OskarasM",
     "url": "https://github.com/OskarasM"
@@ -23,7 +23,7 @@
     "band": {
       "type": "string",
       "title": "Band above the prompt",
-      "description": "auto: while Claude works the band always shows the plan, or why there is none; between tasks it shows only when there is something to see or do (agents, a warning, an action), and the chat size lives in the status line. always: also show the chat-size gauge between tasks and in a new chat. off: status line only.",
+      "description": "auto: while Claude works the band shows the plan (a native progress bar and every step by name) or why there is none; between tasks it shows only when there is something to do (a held message, Compact or Hand off), and the chat size lives in the status line. always: also show a one-line chat and cache summary between tasks. off: status line only (the spinner and agent rows are left as Claude Code draws them).",
       "default": "auto",
       "options": [
         "auto",
@@ -34,7 +34,7 @@
     "progressTool": {
       "type": "boolean",
       "title": "Ask Claude for a progress plan",
-      "description": "On: Claude reports steps and an estimate through a tiny tool (about 150 cached tokens per request, a few dozen per task), a message that runs past 3 tool calls with no plan gets one ~35-token reminder, and a plan that falls behind the work gets a ~30-token reminder to report (at most 3 per message). Off: no tokens at all; the bar then follows Claude’s own todo or task list when it keeps one.",
+      "description": "On: Claude reports steps and an estimate through a tiny tool (about 150 cached tokens per request, a few dozen per task), a message that runs past 3 tool calls with no plan gets one ~35-token reminder, and a plan that falls behind the work gets a ~30-token reminder to report (at most 3 per message). Off: no tokens at all, and no progress bar.",
       "default": true
     },
     "holdMessages": {
@@ -58,13 +58,13 @@
     "notify": {
       "type": "boolean",
       "title": "Desktop alerts",
-      "description": "A pop-up when Claude needs your approval, has waited 15 s on a question, or finishes a run of 2 minutes or more. Uses Claude Code's own notifications (the desktop app, terminals that have them); on Windows Terminal a Windows toast.",
+      "description": "A pop-up when an approval has waited 10 s, a question from Claude has waited 15 s, or a run of 2 minutes or more finishes. Uses Claude Code's own notifications (the desktop app, terminals that have them); on Windows Terminal a Windows toast.",
       "default": true
     },
     "activityDir": {
       "type": "string",
       "title": "Activity marker folder",
-      "description": "Optional. A folder where each session writes a <session>.txt file reading 'busy <ms>' or 'idle <ms>', for your own scripts (for example: sleep the machine once Claude is done). Empty: off.",
+      "description": "Optional. A folder where each session writes a <session>.txt file reading 'busy <ms>', 'waiting <ms>' (Claude needs you) or 'idle <ms>', as Claude Code reports the session (busy includes background agents still running; its time is renewed every minute), for your own scripts (for example: sleep the machine once Claude is done). Empty: off.",
       "default": ""
     }
   }

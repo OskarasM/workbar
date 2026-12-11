@@ -1,11 +1,30 @@
 import type { On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 
-import { advancePlan, bandBudget, calibrationFrom, calibrationSample, fitRows, isSharedLimitOn, limitUntil, minutesLeft, parseSharedLimit } from './lib'
+import { BREAK_AFTER, compareVersions, errorText, isBroken, looksCompacted, recentFailures, withLogLine } from './guard'
+import { bandBudget, fitRows } from './lib'
+import {
+  advancePlan,
+  benchmark,
+  calibrationFrom,
+  calibrationSample,
+  carriedDone,
+  commandKey,
+  factorOf,
+  likelyRange,
+  minutesLeft,
+  mixOf,
+  normalisedMinutes,
+  recordCommand,
+  requestPace,
+  speedScale,
+  usualCommandMs,
+} from './timing'
 import type { Plan } from '../types'
 
 const BAND = {
   hasSurvey: false,
+  isCollapsed: false,
   isWorking: true,
   maxRows: 12,
   bodyColumns: 100,
@@ -15,17 +34,71 @@ const BAND = {
 const idle = (extra: object = {}) => ({ ...(BAND as object), isWorking: false, ...extra }) as never
 
 let now = 1_000_000
-const engine = (on: On) => {
+let store: Record<string, unknown> = {}
+let status: (string | undefined)[] = []
+let logs: string[] = []
+let toasts: string[] = []
+const engine = (on: On, seed: Record<string, unknown> = {}) => {
+  store = { ...seed }
+  status = []
+  logs = []
+  toasts = []
+  on('ui.log', (_$, e) => {
+    logs.push(String((e as { text?: string }).text))
+    return { value: undefined } as never
+  })
   on('clock.now', () => ({ value: now }))
-  on('store.get', () => ({ value: undefined }))
+  on('store.get', (_$, e) => ({ value: store[(e as { key: string }).key] }) as never)
+  on('store.set', (_$, e) => {
+    store[(e as { key: string }).key] = (e as { value: unknown }).value
+    return { value: undefined } as never
+  })
+  on('ui.status', (_$, e) => {
+    status.push((e as { text?: string }).text)
+    return { value: undefined } as never
+  })
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
 }
-const bigChat = (on: On, tokens = 320_000) => {
-  on('store.set', () => ({ value: undefined }) as never)
-  on('turn.complete', (_$, e) => ({ text: e.answer }))
-  on('ui.toast', () => ({ value: undefined }) as never)
-  on('session.usage', () => ({ value: { context: { tokens, window: 1_000_000, percent: 32 }, rateLimits: [] } }) as never)
+const lastStatus = (): string | undefined => status[status.length - 1]
+// A plugin that starts its session: what session.start needs beneath it.
+const starts = (on: On, info: object = {}, version: string | null = '2.1.341') => {
+  on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_DATA: '/data/workbar' } }) as never)
+  on('session.version', () => {
+    if (version === null) throw new Error('no session.version here')
+    return { value: { version } } as never
+  })
+  on('session.start', (_$, e) => ({ cwd: (e as { cwd: string }).cwd }) as never)
+  on('session.info', () => ({ value: info }) as never)
+  on('agent.list', () => ({ value: [] }) as never)
+  on('clock.every', () => ({ value: undefined }) as never)
+  on('tool.register', () => ({ value: undefined }) as never)
+  on('command.register', () => ({ value: undefined }) as never)
+  on('env.get', () => ({ value: undefined }) as never)
 }
+// The chat's transcript as Claude Code would give it: `rows` rows, the newest with id `r<rows>`.
+let rows = 300
+const transcript = () => Array.from({ length: rows }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', text: `row ${i + 1}`, toolUses: [], uuid: `r${i + 1}` }))
+const bigChat = (on: On, tokens = 320_000, promptCache?: object, withTranscript = true) => {
+  rows = 300
+  if (withTranscript)
+    on('session.messages', (_$, e) => {
+      const all = transcript()
+      const last = (e as { last?: number }).last
+      return { value: last ? all.slice(-last) : all } as never
+    })
+  on('turn.complete', (_$, e) => ({ text: e.answer }))
+  on('ui.toast', (_$, e) => {
+    toasts.push(String((e as { text?: string }).text))
+    return { value: undefined } as never
+  })
+  on('session.usage', () => ({ value: { context: { tokens, window: 1_000_000, percent: 32 }, rateLimits: [], promptCache } }) as never)
+}
+const band = ($: { ui: { mount: (a: never) => Promise<unknown> } }, props: unknown = BAND, surface = 'terminal') =>
+  $.ui.mount({ plugin: 'workbar', surface, component: 'AbovePrompt', props } as never) as Promise<{
+    find: (q: object) => Promise<{ text: string; props: Record<string, unknown> } | undefined>
+  }>
+// All the band says, as one string (the terminal draws the progress bar's words as text).
+const said = async (ui: { find: (q: object) => Promise<{ text: string } | undefined> }) => (await ui.find({ type: 'Box' }))?.text ?? ''
 
 // ---- pure helpers ----
 
@@ -36,6 +109,9 @@ test('calibration takes the median of past plans, within 0.15 and 3', async () =
   expect(c > 0.25 && c < 0.35).toBe(true)
   expect(calibrationFrom([0.01, 0.02, 0.03])).toBe(0.15)
   expect(calibrationFrom([0.9])).toBe(0.5) // too few: the default
+  const range = likelyRange(10, history)!
+  expect(range[0]).toBeLessThan(10)
+  expect(range[1]).toBeGreaterThan(10)
 })
 
 test('time left follows the pace of finished steps, not only the first estimate', async () => {
@@ -48,7 +124,6 @@ test('time left follows the pace of finished steps, not only the first estimate'
     doneAt: [60_000, 120_000],
     doneActive: [1, 2],
     waitMs: 0,
-    source: 'progress',
   }
   // two steps in 2 minutes against an estimate of 10 a step, which counts as one more finished step:
   // about 4 minutes a step for the last two, far under the estimate's 20
@@ -65,40 +140,109 @@ test('the band never asks for more rows than a third of the screen, or 12', asyn
   expect(fitRows([{ prio: 1, rows: 1, el: 'a' }, { prio: 9, rows: 1, el: 'b' }, { prio: 5, rows: 2, el: 'c' }], 3)).toEqual(['b', 'c'])
 })
 
+test('a plan sent a few tool calls in, with steps already done, keeps a sensible time left', async () => {
+  // Claude reports 2 of 4 steps done as the plan arrives, then finishes the third 3 minutes later
+  const p = advancePlan(null, ['Read', 'Fix', 'Test', 'Docs'], 10, 2, 0)
+  const later = advancePlan(p, p.steps, 0, 3, 3 * 60_000)
+  const left = minutesLeft(later, 3 * 60_000, 1)!
+  expect(left).toBeGreaterThan(3)
+  expect(left).toBeLessThan(6)
+  // calibration compares only the work this plan saw: the last 2 steps took 6 minutes of the 10 estimated
+  expect(Math.abs(calibrationSample({ ...later, done: 4, doneActive: [0, 0, 3, 6] }, 6)! - 0.6)).toBeLessThan(0.001)
+})
+
+test('a new estimate counts from when it is given, and an overrun never shows under a minute', async () => {
+  const first = advancePlan(null, ['A', 'B', 'C'], 10, 0, 0)
+  const replanned = advancePlan(first, ['A', 'B', 'C', 'D'], 6, 0, 8 * 60_000)
+  expect(Math.abs(minutesLeft(replanned, 8 * 60_000, 1)! - 6)).toBeLessThan(0.001)
+  const slow = advancePlan(null, ['A', 'B'], 4, 0, 0)
+  expect(minutesLeft(slow, 10 * 60_000, 1)!).toBeGreaterThan(3)
+})
+
+test('a slow machine stretches only the local part of the work, and calibration learns at usual speed', async () => {
+  // 10 minutes of work: 4 of model time, 5 of tests, 1 other
+  const p = { modelMs: 4 * 60_000, localMs: 5 * 60_000 }
+  const mix = mixOf(p, 10)
+  expect(Math.abs(mix.model - 0.4) + Math.abs(mix.local - 0.5)).toBeLessThan(0.001)
+  // on battery saver the machine runs 1.7x slower: only the local half stretches
+  expect(Math.abs(speedScale(mix, { machine: 1.7, api: 1 }) - 1.35)).toBeLessThan(0.001)
+  // the 5 minutes of tests would have taken about 2.9 at usual speed
+  expect(Math.abs(normalisedMinutes(p, 10, { machine: 1.7, api: 1 }) - (4 + 5 / 1.7 + 1))).toBeLessThan(0.001)
+  // a plan with under a minute of its own assumes most of the work is the model's
+  expect(mixOf({}, 0.5).model).toBe(0.75)
+})
+
+test('speed factors compare a reading with the usual, and stay at 1 until there is a usual', async () => {
+  expect(factorOf(50, [100, 100, 100, 100], false)).toBe(1) // too few readings yet
+  expect(factorOf(50, [100, 100, 100, 100, 100], false)).toBe(2) // half the work per ms: twice as slow
+  expect(factorOf(300, [100, 100, 100, 100, 100], true)).toBe(3) // three times the ms per token
+  expect(factorOf(10_000, [100, 100, 100, 100, 100], true)).toBe(4) // clamped
+  expect(requestPace(5000, 5)).toBeNull() // too small to say anything
+  expect(requestPace(5000, 350)).toBe(10)
+  let t = 0
+  expect(benchmark(() => t++)).toBeGreaterThan(0)
+  expect(benchmark(() => 0)).toBe(0) // a clock that never moves gives no reading
+})
+
+test('a command is known by its project and first words, and its usual time is remembered', async () => {
+  expect(commandKey('npm test', 'site')).toBe('site|npm test')
+  expect(commandKey('cd C:/x/site && npm run build -- --prod', 'site')).toBe('site|npm run build')
+  expect(commandKey('NODE_ENV=test npx vitest run src/a.test.ts', 'site')).toBe('site|npx vitest run')
+  expect(commandKey('pytest -q tests/test_api.py', 'api')).toBe('api|pytest')
+  expect(commandKey('dotnet.exe build Foo.sln', 'app')).toBe('app|dotnet build')
+  expect(commandKey('   ', 'x')).toBeNull()
+  let h = recordCommand(undefined, 'site|npm test', 60_000, 1)
+  h = recordCommand(h, 'site|npm test', 80_000, 2)
+  h = recordCommand(h, 'site|npm test', 70_000, 3)
+  expect(usualCommandMs(h, 'site|npm test')).toBe(70_000)
+  for (let i = 0; i < 120; i++) h = recordCommand(h, `p|cmd${i}`, 20_000, 10 + i)
+  expect(h).toHaveLength(100)
+  expect(usualCommandMs(h, 'site|npm test')).toBeNull() // the oldest went first
+})
+
+test('a changed plan sent without `done` keeps only the finished steps it still names', async () => {
+  const prev = advancePlan(null, ['Read', 'Check API', 'Run tests', 'Design', 'Write'], 10, 4, 0)
+  expect(carriedDone(prev, ['Read', 'Check API', 'Write code', 'Test'])).toBe(2)
+  expect(carriedDone(prev, ['Branch', 'Read'])).toBe(0)
+  expect(carriedDone(null, ['A'])).toBe(0)
+})
+
 // ---- the band ----
 
-test('a progress plan shows the current step, count and time left', async ($, on) => {
+test('a progress plan shows the current step, count and time left in one light line on the terminal', async ($, on) => {
   engine(on)
   await $.turn.start({ text: 'build the switch', turnId: 't1' })
   now += 3 * 60_000
-  const r = await $.tool.call({
-    tool: 'mcp__workbar__progress',
-    steps: ['Read code', 'Write mode', 'Test'],
-    estimate_minutes: 10,
-    done: 1,
-  } as never)
+  const r = await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['Read code', 'Write mode', 'Test'], estimate_minutes: 10, done: 1 } as never)
   expect(r).toMatchObject({ result: 'ok' })
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: BAND } as never)
+  const ui = await band($)
   expect(await ui.find({ text: /▶ Write mode/ })).toBeDefined()
-  expect(await ui.find({ text: /left/ })).toBeDefined()
+  expect(await said(ui)).toMatch(/^Step 2 of 3 ━+─+ 33% · ~\d+m left · ≈\d\d:\d\d/)
+  // no frame of its own, and two columns in, under Claude Code's own lines
+  const box = await ui.find({ type: 'Box' })
+  expect(box?.props.borderStyle).toBeUndefined()
+  expect(box?.props.paddingLeft).toBe(2)
+  // the desktop keeps its own native bar
+  const desk = await band($, BAND, 'desktop')
+  expect(await said(desk)).toMatch(/Step 2 of 3/)
+  expect(await said(desk)).not.toMatch(/━/)
 })
 
 test('in a short band the steps fold into one line that names the current step and the ones after it', async ($, on) => {
   engine(on)
   await $.turn.start({ text: 'build', turnId: 't1b' })
-  await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['Read the code', 'Write the mode', 'Test it', 'Ship'], estimate_minutes: 10, done: 1 } as never)
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: { ...(BAND as object), maxRows: 4, bodyColumns: 50 } } as never)
+  await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['Read the code', 'Write the mode', 'Test it on Windows', 'Update the docs', 'Ship the release', 'Tell the owner'], estimate_minutes: 10, done: 1 } as never)
+  const ui = await band($, { ...(BAND as object), maxRows: 2, bodyColumns: 50 })
   expect(await ui.find({ text: /✓ 1 done/ })).toBeDefined()
   expect(await ui.find({ text: /▶ Write the mode/ })).toBeDefined()
-  expect(await ui.find({ text: /○ Test it/ })).toBeDefined()
-  expect(await ui.find({ text: /○ Ship/ })).toBeDefined()
+  expect(await ui.find({ text: /○ Tell the owner/ })).toBeDefined()
 })
 
 test('without a plan the band says why there is no bar, and asks Claude for a plan once the task grows', async ($, on) => {
   engine(on)
   on('tool.call', () => ({ result: 'done' }) as never)
   await $.turn.start({ text: 'look around', turnId: 't2' })
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: BAND } as never)
+  const ui = await band($)
   expect(await ui.find({ text: /Thinking\. A progress bar appears if this takes several steps/ })).toBeDefined()
   const first = await $.tool.call({ tool: 'Read', file_path: 'C:/x/Settings.cs' } as never)
   expect((first as { context?: string[] }).context).toBeUndefined()
@@ -120,7 +264,7 @@ test('with plans turned off the band says so, and Claude is never asked for one'
   let context: unknown
   for (let i = 0; i < 6; i++) context ??= ((await $.tool.call({ tool: 'Read', file_path: `C:/x/${i}.cs` } as never)) as { context?: string[] }).context
   expect(context).toBeUndefined()
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: BAND } as never)
+  const ui = await band($)
   expect(await ui.find({ text: /plans are off in \/config/ })).toBeDefined()
 })
 
@@ -130,47 +274,27 @@ test('when the progress tool is not loaded in the chat, the band says how to fix
   on('tool.call', () => ({ result: 'done' }) as never)
   await $.prompt.compose({ model: 'm', promptModel: 'm', surfaces: ['terminal'], tools: ['Agent', 'Read', 'Bash'], outputStyle: null, traits: [] } as never)
   await $.turn.start({ text: 'look around', turnId: 't2m' })
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: BAND } as never)
+  const ui = await band($)
   expect(await ui.find({ text: /progress tool is not loaded in this chat\. Run \/reload-plugins/ })).toBeDefined()
-})
-
-test('every step is named before finished agents get a row', async ($, on) => {
-  engine(on)
-  let n = 0
-  on('agent.spawn', () => ({ model: 'sonnet', agentId: `done${++n}` }) as never)
-  on('turn.complete', (_$, e) => ({ text: e.answer }))
-  await $.turn.start({ text: 'fan out', turnId: 't8s' })
-  await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['Read the code', 'Find the cause', 'Fix the band', 'Run the tests', 'Update the docs'], estimate_minutes: 10, done: 2 } as never)
-  for (let i = 0; i < 3; i++) {
-    await $.agent.spawn({ prompt: 'dig', description: `Look into area ${i}`, subagentType: 'Explore' } as never)
-    await $.turn.complete({ answer: 'ok', durationMs: 1000, isAborted: false, turnId: `a${i}`, reason: 'answer', agentId: `done${i + 1}` } as never)
-  }
-  // 7 rows: 2 for the border, 1 for the bar, 2 for the steps, 2 left for the finished agents
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: { ...(BAND as object), maxRows: 7, bodyColumns: 60 } } as never)
-  for (const step of [/✓ Read the code/, /✓ Find the cause/, /▶ Fix the band/, /○ Run the tests/, /○ Update the docs/]) expect(await ui.find({ text: step })).toBeDefined()
-  expect(await ui.find({ text: /Look into area 0/ })).toBeDefined()
-  expect(await ui.find({ text: /\+2 more/ })).toBeDefined()
 })
 
 test('an unfinished plan carries into your next message, and a different plan starts afresh', async ($, on) => {
   engine(on)
   on('turn.complete', (_$, e) => ({ text: e.answer }))
-  on('store.set', () => ({ value: undefined }) as never)
   on('tool.call', () => ({ result: 'done' }) as never)
   await $.turn.start({ text: 'build it', turnId: 'c1' })
   await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['Read', 'Write', 'Test'], estimate_minutes: 9, done: 1 } as never)
   await $.turn.complete({ answer: 'Which colour?', durationMs: 1000, isAborted: false, turnId: 'c1', reason: 'answer' } as never)
   await $.turn.start({ text: 'blue', turnId: 'c2' })
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: BAND } as never)
+  const ui = await band($)
   expect(await ui.find({ text: /▶ Write/ })).toBeDefined()
-  expect(await ui.find({ text: /plan from your last message/ })).toBeDefined()
-  // past a quick answer, Claude is asked to update it rather than for a new one
+  expect(await said(ui)).toMatch(/Step 2 of 3 \(plan from your last message\)/)
   for (let i = 0; i < 3; i++) await $.tool.call({ tool: 'Read', file_path: `C:/x/${i}.cs` } as never)
   const ask = await $.tool.call({ tool: 'Read', file_path: 'C:/x/3.cs' } as never)
   expect(String((ask as { context?: string[] }).context ?? '')).toMatch(/still shows your plan/)
   await $.tool.call({ tool: 'mcp__workbar__progress', done: 2 } as never)
   expect(await ui.find({ text: /▶ Test/ })).toBeDefined()
-  expect(await ui.find({ text: /plan from your last message/ })).toBeUndefined()
+  expect(await said(ui)).toMatch(/^Step 3 of 3 /)
   await $.turn.complete({ answer: 'ok', durationMs: 1000, isAborted: false, turnId: 'c2', reason: 'answer' } as never)
   await $.turn.start({ text: 'now the footer', turnId: 'c3' })
   await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['Find footer', 'Restyle'], estimate_minutes: 4 } as never)
@@ -181,30 +305,25 @@ test('an unfinished plan carries into your next message, and a different plan st
 test('a plan Claude did not touch in the next message is not carried again', async ($, on) => {
   engine(on)
   on('turn.complete', (_$, e) => ({ text: e.answer }))
-  on('store.set', () => ({ value: undefined }) as never)
   await $.turn.start({ text: 'build it', turnId: 'd1' })
   await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['Read', 'Write', 'Test'], estimate_minutes: 9, done: 1 } as never)
   await $.turn.complete({ answer: 'stopped', durationMs: 1000, isAborted: false, turnId: 'd1', reason: 'answer' } as never)
   await $.turn.start({ text: 'what time is it?', turnId: 'd2' })
   await $.turn.complete({ answer: 'noon', durationMs: 1000, isAborted: false, turnId: 'd2', reason: 'answer' } as never)
   await $.turn.start({ text: 'thanks', turnId: 'd3' })
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: BAND } as never)
+  const ui = await band($)
   expect(await ui.find({ text: /▶ Write/ })).toBeUndefined()
   expect(await ui.find({ text: /Thinking/ })).toBeDefined()
 })
 
-test('Claude’s task list (TaskCreate, TaskUpdate) drives the bar when it reports no plan', async ($, on) => {
+test('a changed plan without `done` does not keep the old count (the 0.5 bar showed step 5 of a new 7-step plan)', async ($, on) => {
   engine(on)
-  let id = 0
-  on('tool.call', (_$, e) => ((e as { tool: string }).tool === 'TaskCreate' ? { result: { task: { id: String(++id), subject: 'x' } } } : { result: { success: true } }) as never)
-  await $.turn.start({ text: 'fix it', turnId: 'tk' })
-  for (const subject of ['Find the bug', 'Fix the bug', 'Add a test']) await $.tool.call({ tool: 'TaskCreate', subject, description: subject } as never)
-  await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' } as never)
-  await $.tool.call({ tool: 'TaskUpdate', taskId: '2', status: 'in_progress' } as never)
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: BAND } as never)
-  expect(await ui.find({ text: /33%/ })).toBeDefined()
-  expect(await ui.find({ text: /▶ Fix the bug/ })).toBeDefined()
-  expect(await ui.find({ text: /○ Add a test/ })).toBeDefined()
+  await $.turn.start({ text: 'review the mod', turnId: 'rp' })
+  await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['Read', 'Check API', 'Run checks', 'Design', 'Write plan'], estimate_minutes: 20, done: 4 } as never)
+  await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['Branch', 'Write timing', 'Types', 'Rewrite', 'Tests', 'Validate', 'Docs'], estimate_minutes: 60 } as never)
+  const ui = await band($)
+  expect(await said(ui)).toMatch(/^Step 1 of 7 /)
+  expect(await ui.find({ text: /▶ Branch/ })).toBeDefined()
 })
 
 test('while Claude shows a plan for approval the band gives up its room', async (t$, on) => {
@@ -217,10 +336,7 @@ test('while Claude shows a plan for approval the band gives up its room', async 
   on('clock.after', () => ({ value: undefined }) as never)
   let duringDialog: unknown
   on('tool.call', async (_$, e) => {
-    if ((e as { tool: string }).tool === 'ExitPlanMode') {
-      const ui = await t$.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: BAND } as never)
-      duringDialog = await ui.find({ text: /engine band/ })
-    }
+    if ((e as { tool: string }).tool === 'ExitPlanMode') duringDialog = await (await band(t$)).find({ text: /engine band/ })
     return { result: 'ok' } as never
   })
   await $.turn.start({ text: 'plan it', turnId: 't2b' })
@@ -229,13 +345,8 @@ test('while Claude shows a plan for approval the band gives up its room', async 
   expect(duringDialog).toBeDefined()
 })
 
-test('time spent waiting on your answer does not eat into the estimate', async ($, on) => {
+test('time spent waiting on your answer does not eat into the estimate', { options: { band: 'off' } }, async ($, on) => {
   engine(on)
-  const status: (string | undefined)[] = []
-  on('ui.status', (_$, e) => {
-    status.push((e as { text?: string }).text)
-    return { value: undefined } as never
-  })
   on('clock.after', () => ({ value: undefined }) as never)
   on('tool.call', e => {
     if ((e as unknown as { tool: string }).tool === 'AskUserQuestion') now += 10 * 60_000 // you take 10 minutes to answer
@@ -245,7 +356,49 @@ test('time spent waiting on your answer does not eat into the estimate', async (
   await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['A', 'B', 'C'], estimate_minutes: 10 } as never)
   await $.tool.call({ tool: 'AskUserQuestion', questions: [] } as never)
   // default calibration 0.5: 10 minutes shows as 5, and the 10 minutes of waiting are not counted
-  expect(status[status.length - 1]).toMatch(/^▶ 0\/3 · ~5m left$/)
+  expect(lastStatus()).toMatch(/^▶ 0\/3 · ~5m left$/)
+})
+
+test('time Claude Code reports as waiting on you (any dialog) is kept out of the estimate', { options: { band: 'off' } }, async ($, on) => {
+  engine(on)
+  on('session.state', (_$, e) => ({ status: (e as { status: string }).status }) as never)
+  on('clock.after', () => ({ value: undefined }) as never)
+  on('tool.call', () => ({ result: 'ok' }) as never)
+  await $.turn.start({ text: 'build', turnId: 'pw' })
+  await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['A', 'B', 'C'], estimate_minutes: 10 } as never)
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' } as never)
+  now += 10 * 60_000 // you come back ten minutes later and approve
+  await $.session.state({ status: 'busy' } as never)
+  await $.tool.call({ tool: 'Bash', command: 'npm test' } as never)
+  expect(lastStatus()).toMatch(/^▶ 0\/3 · ~5m left$/)
+})
+
+test('a turn whose end was never heard does not leave the band stuck: Claude Code says it is idle', async ($, on) => {
+  engine(on)
+  on('session.state', (_$, e) => ({ status: (e as { status: string }).status }) as never)
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return (<Text>engine band</Text>) as never
+  })
+  await $.turn.start({ text: 'build', turnId: 'lost' })
+  await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['A', 'B'], estimate_minutes: 4 } as never)
+  // the band follows Claude Code's own isWorking, whatever workbar last heard
+  expect(await (await band($, idle())).find({ text: /engine band/ })).toBeDefined()
+  // and the status line recovers once the session says it is idle
+  await $.session.state({ status: 'idle' } as never)
+  expect(lastStatus() ?? '').not.toMatch(/^▶/)
+})
+
+test('a reload mid-question never leaves the band hidden', async ($, on) => {
+  engine(on)
+  on('state.get', (_$, e) =>
+    ({ value: (e as { key: string }).key === 'asking' ? { value: 'Claude has a question for you', version: 1 } : undefined }) as never,
+  )
+  starts(on, { state: { status: 'idle' } })
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true } as never)
+  const ui = await band($, idle(), 'terminal')
+  // the stale question was cleared; with nothing else to show the band steps aside rather than vanish behind a dialog
+  expect(await ui.find({ text: /./ })).toBeUndefined()
 })
 
 test('a message into a 350k chat is held once, and a second Enter sends it', async ($, on) => {
@@ -260,6 +413,20 @@ test('a message into a 350k chat is held once, and a second Enter sends it', asy
   const again = await $.prompt.submit({ text: 'now a different job on the website header' } as never)
   expect(again.drop).toBeUndefined()
   expect(again.text).toBe('now a different job on the website header')
+})
+
+test('a cold cache, as Claude Code reports it, holds a message into a 120k chat', async ($, on) => {
+  engine(on)
+  bigChat(on, 120_000, { isWarm: true, expiresAt: now + 5 * 60_000, ttl: '5m', recacheTokens: 120_000 })
+  on('clock.after', () => ({ value: undefined }) as never)
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+  await $.turn.start({ text: 'first task', turnId: 'cc' })
+  await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'cc', reason: 'answer' } as never)
+  const warm = await band($, idle({ isWorking: false }))
+  expect(await warm.find({ key: 'compact' })).toBeUndefined() // 120k and warm: nothing to do
+  now += 6 * 60_000
+  const r = await $.prompt.submit({ text: 'carry on' } as never)
+  expect(String(r.drop)).toMatch(/cache expired/)
 })
 
 test('with holding turned off, a big chat still lets every message through', { options: { holdMessages: false } }, async ($, on) => {
@@ -280,27 +447,10 @@ test('a resent plan with a new step updates the band', async ($, on) => {
   const mid = await $.prompt.submit({ text: 'also add a dark mode toggle', turnId: 't4' } as never)
   expect(String(mid.context ?? '')).toMatch(/updated `steps`/)
   await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['Read', 'Write', 'Dark mode toggle', 'Test'], estimate_minutes: 12 } as never)
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: BAND } as never)
+  const ui = await band($)
   expect(await ui.find({ text: /▶ Write/ })).toBeDefined()
   expect(await ui.find({ text: /✓ Read/ })).toBeDefined()
   expect(await ui.find({ text: /○ Dark mode toggle/ })).toBeDefined()
-})
-
-test('Claude’s own todo list drives the bar when it reports no plan', async ($, on) => {
-  engine(on)
-  on('tool.call', () => ({ result: 'ok' }) as never)
-  await $.turn.start({ text: 'fix it', turnId: 't4b' })
-  await $.tool.call({
-    tool: 'TodoWrite',
-    todos: [
-      { content: 'Find the bug', status: 'completed', activeForm: 'Finding' },
-      { content: 'Fix the bug', status: 'in_progress', activeForm: 'Fixing' },
-      { content: 'Add a test', status: 'pending', activeForm: 'Testing' },
-    ],
-  } as never)
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: BAND } as never)
-  expect(await ui.find({ text: /33%/ })).toBeDefined()
-  expect(await ui.find({ text: /▶ Fix the bug/ })).toBeDefined()
 })
 
 test('three failed calls in a row raise a warning, and a success clears it', async ($, on) => {
@@ -310,11 +460,33 @@ test('three failed calls in a row raise a warning, and a success clears it', asy
   await $.turn.start({ text: 'run tests', turnId: 't4c' })
   await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['Test'], estimate_minutes: 2 } as never)
   for (let i = 0; i < 3; i++) await $.tool.call({ tool: 'Bash', command: 'npm test' } as never)
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: BAND } as never)
+  const ui = await band($)
   expect(await ui.find({ text: /3 failed Bash calls in a row/ })).toBeDefined()
   fail = false
   await $.tool.call({ tool: 'Bash', command: 'npm test' } as never)
   expect(await ui.find({ text: /failed Bash calls/ })).toBeUndefined()
+})
+
+test('a test run that is known here shows how long it usually takes, and holds up the time left', async (t$, on) => {
+  const $ = t$
+  // no session folder yet: commands are kept under "-"
+  engine(on, { cmds: [{ key: '-|npm test', ms: [120_000, 120_000, 120_000], at: 1 }] })
+  let seen: { text?: string; left?: string } = {}
+  on('tool.call', async (_$, e) => {
+    if ((e as { tool: string }).tool !== 'Bash') return { result: 'ok' } as never
+    now += 30_000
+    const ui = await band(t$)
+    seen = { text: (await ui.find({ text: /npm test/ }))?.text, left: await said(ui) }
+    now += 60_000
+    return { result: 'ok' } as never
+  })
+  await $.turn.start({ text: 'test it', turnId: 'cmd' })
+  await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['Run the tests', 'Fix'], estimate_minutes: 1 } as never)
+  await $.tool.call({ tool: 'Bash', command: 'npm test -- --watch=false' } as never)
+  expect(seen.text).toMatch(/npm test · 30s · usually ~2m 00s/)
+  expect(seen.left).toMatch(/~2m left/) // a 1-minute estimate, but the tests alone usually need 1.5 more
+  // and the run was remembered, at usual speed
+  expect((store.cmds as { key: string; ms: number[] }[])[0]!.ms).toEqual([120_000, 120_000, 120_000, 90_000])
 })
 
 test('a disconnected Chrome extension shows reconnect help and tells Claude to wait', async ($, on) => {
@@ -326,7 +498,7 @@ test('a disconnected Chrome extension shows reconnect help and tells Claude to w
   await $.turn.start({ text: 'check the site', turnId: 't5' })
   const r = await $.tool.call({ tool: 'mcp__claude-in-chrome__navigate', url: 'https://example.com' } as never)
   expect(String((r as { context?: string[] }).context ?? '')).toMatch(/wait for the user/)
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: BAND } as never)
+  const ui = await band($)
   expect(await ui.find({ text: /Chrome extension disconnected/ })).toBeDefined()
 })
 
@@ -335,11 +507,11 @@ test('a large chat offers Compact for the same task and Hand off for a new one',
   bigChat(on)
   await $.turn.start({ text: 'task', turnId: 't6' })
   await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 't6', reason: 'answer' } as never)
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: idle() } as never)
+  const ui = await band($, idle())
   expect(await ui.find({ key: 'compact' })).toBeDefined()
   expect(await ui.find({ key: 'handoff' })).toBeDefined()
   expect(await ui.find({ text: /★ Compact/ })).toBeDefined()
-  expect(await ui.find({ text: /ACTION/ })).toBeDefined()
+  expect(await ui.find({ text: /Long chat/ })).toBeDefined()
 })
 
 test('in a narrow tab the actions stay on one line and the recommended one is starred', async ($, on) => {
@@ -348,92 +520,123 @@ test('in a narrow tab the actions stay on one line and the recommended one is st
   await $.turn.start({ text: 'task', turnId: 't7' })
   await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['A', 'B'], estimate_minutes: 5, done: 2 } as never)
   await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 't7', reason: 'answer' } as never)
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: idle({ bodyColumns: 44 }) } as never)
+  const ui = await band($, idle({ bodyColumns: 44 }))
   expect(await ui.find({ text: /★ Hand off/ })).toBeDefined()
   expect(await ui.find({ text: /same task|new task/ })).toBeUndefined() // hints drop first
 })
 
-test('many subagents in a short band collapse into a summary row', async ($, on) => {
-  engine(on)
-  let n = 0
-  on('agent.spawn', () => ({ model: 'sonnet', agentId: `ag${++n}` }) as never)
-  await $.turn.start({ text: 'fan out', turnId: 't8a' })
-  await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['Search', 'Merge'], estimate_minutes: 5 } as never)
-  for (let i = 0; i < 10; i++) await $.agent.spawn({ prompt: 'dig', description: `Explore area ${i}`, subagentType: 'Explore' } as never)
-  // 8 rows: 2 for the border, 2 for the plan, 4 for agents: 3 named and a summary
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: { ...(BAND as object), maxRows: 8 } } as never)
-  expect(await ui.find({ text: /Explore area 0/ })).toBeDefined()
-  expect(await ui.find({ text: /Explore area 2/ })).toBeDefined()
-  expect(await ui.find({ text: /Explore area 3/ })).toBeUndefined()
-  expect(await ui.find({ text: /\+7 more \(7 running\)/ })).toBeDefined()
-})
-
-test('each subagent gets a row that shows its progress, and finishing marks it done', async ($, on) => {
-  engine(on)
-  on('agent.spawn', () => ({ model: 'sonnet', agentId: 'ag1' }) as never)
-  on('tool.call', () => ({ result: 'done' }) as never)
-  on('turn.complete', (_$, e) => ({ text: e.answer }))
-  await $.turn.start({ text: 'audit the design', turnId: 't8' })
-  await $.agent.spawn({ prompt: 'review it', description: 'Audit the panel design', subagentType: 'code-reviewer' } as never)
-  await $.tool.call({ tool: 'Read', file_path: 'C:/x/Flyout.xaml', agentId: 'ag1' } as never)
-  await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['Read', 'Judge', 'Report'], done: 1, agentId: 'ag1' } as never)
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: BAND } as never)
-  expect(await ui.find({ text: /Audit the panel design/ })).toBeDefined()
-  expect(await ui.find({ text: /step 2\/3 · 1 tool/ })).toBeDefined()
-  expect(await ui.find({ text: /Flyout\.xaml/ })).toBeDefined()
-  await $.turn.complete({ answer: 'ok', durationMs: 1000, isAborted: false, turnId: 'a-t', reason: 'answer', agentId: 'ag1' } as never)
-  expect(await ui.find({ text: /✓ / })).toBeDefined()
-})
-
-test('with the main turn over but an agent still running, the band says WAITING and offers no Compact', async ($, on) => {
+test('with the main turn over but an agent still running, no Compact is offered', async ($, on) => {
   engine(on)
   bigChat(on)
   on('agent.spawn', () => ({ model: 'sonnet', agentId: 'ag2' }) as never)
   await $.turn.start({ text: 'research', turnId: 't9' })
   await $.agent.spawn({ prompt: 'dig', description: 'Background research', subagentType: 'general-purpose', background: true } as never)
   await $.turn.complete({ answer: 'started', durationMs: 1000, isAborted: false, turnId: 't9', reason: 'answer' } as never)
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: idle() } as never)
-  expect(await ui.find({ text: /WAITING/ })).toBeDefined()
-  expect(await ui.find({ text: /1 agent still running/ })).toBeDefined()
+  const ui = await band($, idle())
   expect(await ui.find({ key: 'compact' })).toBeUndefined()
 })
 
-test('at a usage limit the band offers only Log in, without repeating the limit', async ($, on) => {
+// ---- inside Claude Code's own parts ----
+
+const agentRow = (id: string, label: string, description = 'Audit the panel design') =>
+  ({
+    plugin: 'workbar',
+    surface: 'terminal',
+    component: 'AgentRow',
+    requestId: id,
+    props: { id, description, type: 'Explore', status: 'running', kind: 'local_agent', taskStatus: 'running', label, startTime: 0, cwd: '/', tokenCount: 0, tokenSamples: [], hasRow: true, rowIds: [id], isHidden: false },
+  }) as never
+
+test('each subagent row in Claude Code’s agent list shows its step and tools, and keeps its own columns', async ($, on) => {
+  engine(on)
+  on('agent.spawn', () => ({ model: 'sonnet', agentId: 'ag1' }) as never)
+  on('tool.call', () => ({ result: 'done' }) as never)
+  let drawn: { label?: unknown } = {}
+  on('ui.render', ($, e) => {
+    drawn = { label: (e.props as { label?: unknown }).label }
+    const { Text } = $.ui.resolve(e)
+    return (<Text>engine row</Text>) as never
+  })
+  await $.turn.start({ text: 'audit the design', turnId: 't8' })
+  await $.agent.spawn({ prompt: 'review it', description: 'Audit the panel design', subagentType: 'code-reviewer' } as never)
+  await $.tool.call({ tool: 'Read', file_path: 'C:/x/Flyout.xaml', agentId: 'ag1' } as never)
+  await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['Read', 'Judge', 'Report'], done: 1, agentId: 'ag1' } as never)
+  const ui = (await $.ui.mount(agentRow('ag1', 'Audit the panel design'))) as { find: (q: object) => Promise<unknown>; unmount: () => Promise<void> }
+  expect(await ui.find({ text: /engine row/ })).toBeDefined()
+  expect(drawn.label).toBe('step 2/3 · 1 tool · Read Flyout.xaml')
+  await ui.unmount()
+  // a progress summary of the agent's own wins over workbar's last action
+  await $.ui.mount(agentRow('ag1', 'Checking contrast on the flyout'))
+  expect(drawn.label).toBe('step 2/3 · 1 tool · Checking contrast on the flyout')
+})
+
+test('Claude Code’s agent list is the record: an agent it no longer runs is not shown as running', async ($, on) => {
+  engine(on)
+  on('agent.spawn', () => ({ model: 'sonnet', agentId: 'gone' }) as never)
+  starts(on, { state: { status: 'busy' } })
+  await $.agent.spawn({ prompt: 'dig', description: 'Dig', subagentType: 'Explore' } as never)
+  expect(lastStatus()).toBe('● 1 agent running')
+  // the module reloads; the agent's end was never heard, and Claude Code lists it no more
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true } as never)
+  await $.turn.start({ text: 'go', turnId: 'r1' })
+  expect(lastStatus()).not.toMatch(/agent/)
+})
+
+test('the spinner names the step Claude is on, and never covers Claude Code’s own message', async ($, on) => {
+  engine(on)
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    const p = e.props as { word: string; message: string | null }
+    return (<Text>{p.message ?? p.word}</Text>) as never
+  })
+  await $.turn.start({ text: 'build', turnId: 'sp' })
+  await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['Read', 'Fix the band', 'Test'], estimate_minutes: 6, done: 1 } as never)
+  const spin = (message: string | null, surface = 'terminal') =>
+    $.ui.mount({ plugin: 'workbar', surface, component: 'Spinner', requestId: 'main', props: { word: 'Sauteing', message, suffix: '…', mode: 'tool-use' } } as never)
+  const sees = async (message: string | null, text: string, surface = 'terminal') => {
+    const ui = (await spin(message, surface)) as { find: (q: object) => Promise<unknown>; unmount: () => Promise<void> }
+    const found = await ui.find({ text })
+    await ui.unmount()
+    return found
+  }
+  expect(await sees(null, 'Step 2/3: Fix the band')).toBeDefined()
+  expect(await sees('Compacting', 'Compacting')).toBeDefined()
+  expect(await sees(null, 'Sauteing', 'desktop')).toBeDefined()
+})
+
+test('the line that closes a turn says how the plan went', async ($, on) => {
   engine(on)
   on('turn.complete', (_$, e) => ({ text: e.answer }))
-  on('ui.toast', () => ({ value: undefined }) as never)
-  on('store.set', () => ({ value: undefined }) as never)
-  on('session.usage', () =>
-    ({ value: { context: { tokens: 320_000, window: 1_000_000, percent: 32 }, rateLimits: [{ kind: 'five_hour', percentUsed: 100, resetsAt: '2030-01-01T00:00:00Z' }] } }) as never,
-  )
-  await $.turn.start({ text: 'more work', turnId: 't10' })
-  await $.turn.complete({ answer: '', durationMs: 1000, isAborted: false, turnId: 't10', reason: 'error' } as never)
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: idle() } as never)
-  expect(await ui.find({ key: 'login' })).toBeDefined()
-  expect(await ui.find({ text: /★ Log in/ })).toBeDefined()
-  expect(await ui.find({ text: /100%/ })).toBeUndefined()
-  expect(await ui.find({ key: 'compact' })).toBeUndefined()
+  on('ui.render', ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return (<Text>{`Baked for ${(e.props as { durationMs: number }).durationMs / 1000}s`}</Text>) as never
+  })
+  await $.turn.start({ text: 'build', turnId: 'td' })
+  await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['A', 'B', 'C'], estimate_minutes: 10, done: 1 } as never)
+  now += 4 * 60_000
+  await $.turn.complete({ answer: 'done', durationMs: 240_000, isAborted: false, turnId: 'td', reason: 'answer' } as never)
+  const line = (durationMs: number) => $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'TurnDuration', requestId: `m${durationMs}`, props: { word: 'Baked', durationMs } } as never)
+  const mine = await line(240_000)
+  expect(await mine.find({ text: /Baked for 240s/ })).toBeDefined()
+  expect(await mine.find({ text: /1\/3 steps · estimated 5m/ })).toBeDefined()
+  // an older turn's line is left as it was
+  expect(await (await line(3000)).find({ text: /steps/ })).toBeUndefined()
 })
 
-test('the status line mirrors progress, and shows when Claude is asking you something', async ($, on) => {
+test('with the band on, the status line stays quiet while Claude works and says when Claude is asking you something', async ($, on) => {
   engine(on)
-  const status: (string | undefined)[] = []
-  on('ui.status', (_$, e) => {
-    status.push((e as { text?: string }).text)
-    return { value: undefined } as never
-  })
   on('clock.after', () => ({ value: undefined }) as never)
   let seenWhileAsking: string | undefined
   on('tool.call', (_$, e) => {
-    if ((e as { tool: string }).tool === 'AskUserQuestion') seenWhileAsking = status[status.length - 1]
+    if ((e as { tool: string }).tool === 'AskUserQuestion') seenWhileAsking = lastStatus()
     return { result: 'ok' } as never
   })
   await $.turn.start({ text: 'build', turnId: 't12' })
   await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['A', 'B', 'C', 'D'], estimate_minutes: 8, done: 1 } as never)
-  expect(status[status.length - 1]).toMatch(/^▶ 1\/4 · ~.+ left$/)
+  expect(lastStatus()).toBeUndefined() // the band and the spinner line already show the plan
   await $.tool.call({ tool: 'AskUserQuestion', questions: [] } as never)
   expect(seenWhileAsking).toBe('◆ Claude has a question for you')
-  expect(status[status.length - 1]).toMatch(/^▶ 1\/4/)
+  expect(lastStatus()).toBeUndefined()
 })
 
 test('with the band off only the status line reports', { options: { band: 'off' } }, async ($, on) => {
@@ -444,29 +647,30 @@ test('with the band off only the status line reports', { options: { band: 'off' 
   })
   await $.turn.start({ text: 'build', turnId: 't13' })
   await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['A', 'B'], estimate_minutes: 4 } as never)
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: BAND } as never)
-  expect(await ui.find({ text: /engine band/ })).toBeDefined()
+  expect(await (await band($)).find({ text: /engine band/ })).toBeDefined()
 })
 
-// ---- 0.3.0: desktop app, cheaper topic check, app-native alerts, permission waits ----
-
 for (const surface of ['terminal', 'desktop'] as const) {
-  test(`on the ${surface} the band draws a plan, agents and actions without being refused`, async ($, on) => {
-    engine(on)
-    bigChat(on)
-    on('agent.spawn', () => ({ model: 'sonnet', agentId: 'ag-s' }) as never)
-    await $.turn.start({ text: 'build', turnId: `s-${surface}` })
-    await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['Read', 'Write', 'Test'], estimate_minutes: 6, done: 1 } as never)
-    await $.agent.spawn({ prompt: 'dig', description: 'Look into the API', subagentType: 'Explore' } as never)
-    const working = await $.ui.mount({ plugin: 'workbar', surface, component: 'AbovePrompt', props: BAND } as never)
-    expect(await working.find({ text: /▶ Write/ })).toBeDefined()
-    expect(await working.find({ text: /Look into the API/ })).toBeDefined()
-    await $.turn.complete({ answer: 'ok', durationMs: 1000, isAborted: false, turnId: 'a-s', reason: 'answer', agentId: 'ag-s' } as never)
-    await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: `s-${surface}`, reason: 'answer' } as never)
-    const idleBand = await $.ui.mount({ plugin: 'workbar', surface, component: 'AbovePrompt', props: idle() } as never)
-    expect(await idleBand.find({ key: 'compact' })).toBeDefined()
-    expect(await idleBand.find({ text: /320k/ })).toBeDefined()
-  })
+  for (const bodyColumns of [50, 80, 160]) {
+    test(`on the ${surface} at ${bodyColumns} columns the band and pane draw without being refused`, async ($, on) => {
+      engine(on)
+      bigChat(on)
+      on('agent.spawn', () => ({ model: 'sonnet', agentId: 'ag-s' }) as never)
+      on('agent.list', () => ({ value: [] }) as never)
+      await $.turn.start({ text: 'build', turnId: `s-${surface}-${bodyColumns}` })
+      await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['Read the code', 'Write the fix', 'Run the tests', 'Update the docs'], estimate_minutes: 6, done: 1 } as never)
+      await $.agent.spawn({ prompt: 'dig', description: 'Look into the API', subagentType: 'Explore' } as never)
+      const working = await band($, { ...(BAND as object), bodyColumns }, surface)
+      expect(await working.find({ text: /▶ Write the fix/ })).toBeDefined()
+      const pane = await $.ui.mount({ plugin: 'workbar', surface, component: 'Pane', requestId: 'workbar-tasks', props: { title: 'Workbar', isFocused: false, bodyColumns, placement: 'dock', scroll: { offset: 0, bodyRows: 20 }, view: {} } } as never)
+      expect(await pane.find({ text: /Look into the API/ })).toBeDefined()
+      expect(await pane.find({ text: /this machine: usual speed/ })).toBeDefined()
+      await $.turn.complete({ answer: 'ok', durationMs: 1000, isAborted: false, turnId: 'a-s', reason: 'answer', agentId: 'ag-s' } as never)
+      await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: `s-${surface}-${bodyColumns}`, reason: 'answer' } as never)
+      const idleBand = await band($, idle({ bodyColumns }), surface)
+      expect(await idleBand.find({ key: 'compact' })).toBeDefined()
+    })
+  }
 }
 
 test('the topic check never calls Haiku for a message about the same work', { options: { topicCheck: true } }, async ($, on) => {
@@ -496,9 +700,9 @@ test('alerts use Claude Code’s own notification, and on Windows a bell-only on
   engine(on)
   on('env.get', (_$, e) => ({ value: (e as { name: string }).name === 'OS' ? 'Windows_NT' : undefined }) as never)
   on('session.start', (_$, e) => ({ cwd: (e as { cwd: string }).cwd }) as never)
-  on('settings.read', () => ({ value: {} }) as never)
+  on('session.info', () => ({ value: {} }) as never)
+  on('agent.list', () => ({ value: [] }) as never)
   on('clock.every', () => ({ value: undefined }) as never)
-  on('ui.log', () => ({ value: undefined }) as never)
   on('tool.register', () => ({ value: undefined }) as never)
   on('command.register', () => ({ value: undefined }) as never)
   bigChat(on, 1_000)
@@ -522,49 +726,30 @@ test('alerts use Claude Code’s own notification, and on Windows a bell-only on
   expect(toasts).toBe(1)
 })
 
-test('time on a permission prompt is kept out of the estimate', async ($, on) => {
-  engine(on)
-  const status: (string | undefined)[] = []
-  on('ui.status', (_$, e) => {
-    status.push((e as { text?: string }).text)
-    return { value: undefined } as never
-  })
-  on('tool.call', () => ({ result: 'ok' }) as never)
-  on('classic.Notification', () => ({}) as never)
-  await $.turn.start({ text: 'build', turnId: 'pw' })
-  await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['A', 'B', 'C'], estimate_minutes: 10 } as never)
-  await $.classic.Notification({ notification_type: 'permission_prompt', message: 'Claude needs your permission to use Bash' } as never)
-  now += 10 * 60_000 // you come back ten minutes later and approve
-  await $.tool.call({ tool: 'Bash', command: 'npm test' } as never)
-  await $.tool.call({ tool: 'mcp__workbar__progress', done: 0 } as never)
-  expect(status[status.length - 1]).toMatch(/^▶ 0\/3 · ~5m left$/)
-})
-
-test('Claude Code’s usage-limit notice brings up Log in, and /login clears it', async ($, on) => {
-  engine(on)
-  on('turn.complete', (_$, e) => ({ text: e.answer }))
-  on('ui.toast', () => ({ value: undefined }) as never)
+test('an approval you answer within 10 s sends no alert; one left waiting does', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  on('store.get', () => ({ value: undefined }))
   on('store.set', () => ({ value: undefined }) as never)
-  on('ui.render', ($, e) => {
-    const { Text } = $.ui.resolve(e)
-    return (<Text>engine band</Text>) as never
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('session.state', (_$, e) => ({ status: (e as { status: string }).status }) as never)
+  on('ui.status', () => ({ value: undefined }) as never)
+  let alerts = 0
+  on('ui.notify', () => {
+    alerts++
+    return { value: { isSent: true, channel: 'desktop' } } as never
   })
-  on('prompt.submit', (_$, e) => ({ text: e.text }))
-  // the turn ends normally on a grace allowance, with the window still under 100%
-  on('session.usage', () =>
-    ({ value: { context: { tokens: 90_000, window: 1_000_000, percent: 9 }, rateLimits: [{ kind: 'five_hour', percentUsed: 97, resetsAt: '2030-01-01T00:00:00Z' }] } }) as never,
-  )
-  await $.turn.start({ text: 'work', turnId: 'lim' })
-  await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'lim', reason: 'answer' } as never)
-  await $.session.append({ message: { type: 'system', content: [{ type: 'text', text: 'Usage limit reached · continuing automatically at 8pm · esc to cancel' }] } } as never)
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: idle() } as never)
-  expect(await ui.find({ text: /★ Log in/ })).toBeDefined()
-  await $.prompt.submit({ text: '/login', command: { name: 'login', args: '' } } as never)
-  expect(await ui.find({ key: 'login' })).toBeUndefined()
-  expect(await ui.find({ text: /engine band/ })).toBeDefined()
+  await $.turn.start({ text: 'go', turnId: 'ap' })
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' } as never)
+  await clock.advance(4000)
+  await $.session.state({ status: 'busy' } as never)
+  await clock.advance(20_000)
+  expect(alerts).toBe(0)
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' } as never)
+  await clock.advance(11_000)
+  expect(alerts).toBe(1)
 })
 
-// ---- 0.4.0: compaction told plainly ----
+// ---- compaction told plainly ----
 
 const SUMMARY = [{ role: 'user', text: 'Summary of the chat so far', toolUses: [] }]
 
@@ -577,14 +762,21 @@ test('after a compaction the stale pre-compaction size never holds a message (th
   await $.turn.start({ text: 'long task', turnId: 'k1' })
   await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'k1', reason: 'answer' } as never)
   await $.session.compact({ trigger: 'manual', messages: SUMMARY } as never)
-  // a turn that ends before any new reply reads the old figure again
   await $.turn.start({ text: 'x', turnId: 'k2' })
   await $.turn.complete({ answer: '', durationMs: 10, isAborted: false, turnId: 'k2', reason: 'answer' } as never)
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: idle() } as never)
+  const ui = await band($, idle())
   expect(await ui.find({ text: /Compacted 360k → 25k/ })).toBeDefined()
   expect(await ui.find({ key: 'compact' })).toBeUndefined()
   const r = await $.prompt.submit({ text: 'carry on with the same task please' } as never)
   expect(r.drop).toBeUndefined()
+})
+
+test('a compaction Claude Code makes by itself is told as its own', async ($, on) => {
+  engine(on)
+  bigChat(on, 220_000)
+  on('session.compact', () => ({ messages: SUMMARY, tokensBefore: 220_000, tokensAfter: 30_000 }) as never)
+  await $.session.compact({ trigger: 'auto', messages: SUMMARY } as never)
+  expect(await (await band($, idle())).find({ text: /Claude Code compacted the chat 220k → 30k/ })).toBeDefined()
 })
 
 test('a compaction that is skipped says why in the band', async ($, on) => {
@@ -594,8 +786,7 @@ test('a compaction that is skipped says why in the band', async ($, on) => {
   await $.turn.start({ text: 'task', turnId: 'k3' })
   await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'k3', reason: 'answer' } as never)
   await $.session.compact({ trigger: 'manual', messages: SUMMARY } as never)
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: idle() } as never)
-  expect(await ui.find({ text: /Too few messages to compact yet/ })).toBeDefined()
+  expect(await (await band($, idle())).find({ text: /Too few messages to compact yet/ })).toBeDefined()
 })
 
 test('while a compaction runs the band says so and offers no Compact', async (t$, on) => {
@@ -603,15 +794,10 @@ test('while a compaction runs the band says so and offers no Compact', async (t$
   engine(on)
   bigChat(on)
   let during: { text?: unknown; button?: unknown; status?: string } = {}
-  const status: (string | undefined)[] = []
-  on('ui.status', (_$, e) => {
-    status.push((e as { text?: string }).text)
-    return { value: undefined } as never
-  })
   on('session.compact', async () => {
     now += 90_000
-    const ui = await t$.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: idle() } as never)
-    during = { text: await ui.find({ text: /Compacting the chat · 1m 30s so far/ }), button: await ui.find({ key: 'compact' }), status: status[status.length - 1] }
+    const ui = await band(t$, idle())
+    during = { text: await ui.find({ text: /Compacting the chat · 1m 30s so far/ }), button: await ui.find({ key: 'compact' }), status: lastStatus() }
     return { messages: SUMMARY, tokensBefore: 320_000, tokensAfter: 30_000 } as never
   })
   await $.turn.start({ text: 'task', turnId: 'k4' })
@@ -624,47 +810,11 @@ test('while a compaction runs the band says so and offers no Compact', async (t$
 
 test('a new chat in always mode shows the band from the start and says what it is for', { options: { band: 'always' } }, async ($, on) => {
   engine(on)
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: idle() } as never)
-  expect(await ui.find({ text: /READY/ })).toBeDefined()
+  const ui = await band($, idle())
   expect(await ui.find({ text: /New chat · a progress bar shows when Claude works through several steps/ })).toBeDefined()
 })
 
-// ---- 0.5.0: honest time left, a bar that keeps up, one usage limit for every chat ----
-
-test('a plan sent a few tool calls in, with steps already done, keeps a sensible time left', async () => {
-  // Claude reports 2 of 4 steps done as the plan arrives, then finishes the third 3 minutes later
-  const p = advancePlan(null, ['Read', 'Fix', 'Test', 'Docs'], 10, 2, 0, 'progress')
-  const later = advancePlan(p, p.steps, 0, 3, 3 * 60_000, 'progress')
-  // a pace of 3 min a step against the estimate's 5: about 4 minutes left, not the 1 minute that
-  // counting the two early steps as instant used to give
-  const left = minutesLeft(later, 3 * 60_000, 1)!
-  expect(left).toBeGreaterThan(3)
-  expect(left).toBeLessThan(6)
-  // calibration compares only the work this plan saw: the last 2 steps took 6 minutes of the 10 estimated
-  expect(Math.abs(calibrationSample({ ...later, done: 4, doneActive: [0, 0, 3, 6] }, 6)! - 0.6)).toBeLessThan(0.001)
-})
-
-test('a new estimate counts from when it is given, and an overrun never shows under a minute', async () => {
-  const first = advancePlan(null, ['A', 'B', 'C'], 10, 0, 0, 'progress')
-  // 8 minutes in, Claude re-plans: 6 more minutes
-  const replanned = advancePlan(first, ['A', 'B', 'C', 'D'], 6, 0, 8 * 60_000, 'progress')
-  expect(Math.abs(minutesLeft(replanned, 8 * 60_000, 1)! - 6)).toBeLessThan(0.001)
-  // 10 minutes into a 4-minute estimate with nothing reported: still a few minutes, not "under 1m"
-  const slow = advancePlan(null, ['A', 'B'], 4, 0, 0, 'progress')
-  expect(minutesLeft(slow, 10 * 60_000, 1)!).toBeGreaterThan(3)
-})
-
-test('the shared usage-limit flag holds until a login or its reset', async () => {
-  expect(parseSharedLimit('not json')).toBeNull()
-  const s = parseSharedLimit(JSON.stringify({ hitAt: 1000 }))!
-  expect(s.until).toBe(1000 + 5 * 60 * 60_000)
-  expect(isSharedLimitOn(s, 2000, 0)).toBe(true)
-  expect(isSharedLimitOn({ ...s, clearedAt: 1500 }, 2000, 0)).toBe(false) // logged in since
-  expect(isSharedLimitOn(s, 2000, 1500)).toBe(false) // this chat got a reply since
-  expect(isSharedLimitOn(s, s.until, 0)).toBe(false) // the window has reset
-  const reset = Date.parse('2030-01-01T10:00:00Z')
-  expect(limitUntil([{ pct: 100, resetsAt: '2030-01-01T10:00:00Z' }, { pct: 40, resetsAt: '2030-01-01T09:00:00Z' }], reset - 1000)).toBe(reset)
-})
+// ---- the bar keeps up, and estimates learn ----
 
 test('a plan the work has run ahead of gets a short reminder to report finished steps', async ($, on) => {
   engine(on)
@@ -684,21 +834,16 @@ test('a plan the work has run ahead of gets a short reminder to report finished 
   expect(notes[5]).toMatch(/step 1\/3 "Read".*`done`/)
   await work(5)
   expect(notes.slice(6).join('')).toBe('') // one reminder, then quiet for a while
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: BAND } as never)
-  expect(await ui.find({ text: /report 3m old/ })).toBeDefined()
+  const ui = await band($)
+  expect(await said(ui)).toMatch(/report 3m old/)
   await $.tool.call({ tool: 'mcp__workbar__progress', done: 1 } as never)
-  expect(await ui.find({ text: /report \d+m old/ })).toBeUndefined()
+  expect(await said(ui)).not.toMatch(/report \d+m old/)
   await work(18)
   expect(notes.filter(Boolean)).toHaveLength(3) // at most 3 per message
 })
 
 test('a run that ends one step short has finished its plan: not carried, and counted for calibration', async ($, on) => {
   engine(on)
-  const saved: string[] = []
-  on('store.set', (_$, e) => {
-    saved.push(JSON.stringify(e))
-    return { value: undefined } as never
-  })
   on('turn.complete', (_$, e) => ({ text: e.answer }))
   await $.turn.start({ text: 'build', turnId: 'f1' })
   await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['A', 'B', 'C'], estimate_minutes: 6 } as never)
@@ -706,141 +851,334 @@ test('a run that ends one step short has finished its plan: not carried, and cou
   await $.tool.call({ tool: 'mcp__workbar__progress', done: 2 } as never)
   now += 60_000
   await $.turn.complete({ answer: 'All done.', durationMs: 1000, isAborted: false, turnId: 'f1', reason: 'answer' } as never)
-  expect(saved).toEqual([JSON.stringify({ value: [0.5], key: 'calib2' })])
+  expect(store.calib3).toEqual([0.5])
   await $.turn.start({ text: 'thanks', turnId: 'f2' })
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: BAND } as never)
-  expect(await ui.find({ text: /plan from your last message/ })).toBeUndefined()
+  const ui = await band($)
   expect(await ui.find({ text: /Thinking/ })).toBeDefined()
 })
 
-// A machine with the shared limit flag in memory, and the engine's own band beneath workbar's.
-// On Windows the engine hands paths on with its own separators and drive: compare them in one spelling.
-const unix = (p: string) => p.split(String.fromCharCode(92)).join('/').replace(/^[A-Za-z]:/, '')
-const machine = (on: On, flag: { text?: string }, options: { dir?: string } = {}) => {
-  const clock = mock.clock(on, { now: 1_000_000 })
+test('calibration from 0.5 carries over until three new plans have finished', { options: { band: 'off' } }, async ($, on) => {
+  engine(on, { calib2: [0.3, 0.3, 0.3, 0.3] })
+  on('turn.complete', (_$, e) => ({ text: e.answer }))
+  await $.turn.start({ text: 'build', turnId: 'cal' })
+  await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['A', 'B', 'C'], estimate_minutes: 10 } as never)
+  expect(lastStatus()).toMatch(/~3m left/) // 10 × 0.3 from the old history
+  now += 3 * 60_000
+  await $.tool.call({ tool: 'mcp__workbar__progress', done: 2 } as never)
+  await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'cal', reason: 'answer' } as never)
+  expect((store.calib3 as number[]).length).toBe(5) // the old history plus this plan
+})
+
+test('the activity marker follows what Claude Code says the session is doing', { options: { activityDir: '/act' } }, async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
   mock.store(on)
-  mock.env(on, { HOME: '/home/me' })
+  const unix = (p: string) => p.split(String.fromCharCode(92)).join('/').replace(/^[A-Za-z]:/, '')
   on('session.start', (_$, e) => ({ cwd: (e as { cwd: string }).cwd }) as never)
-  on('settings.read', () => ({ value: {} }) as never)
-  on('ui.log', () => ({ value: undefined }) as never)
-  on('ui.status', () => ({ value: undefined }) as never)
-  on('ui.toast', () => ({ value: undefined }) as never)
-  on('ui.notify', () => ({ value: { isSent: true, channel: 'desktop' } }) as never)
+  on('session.info', () => ({ value: {} }) as never)
+  on('session.state', (_$, e) => ({ status: (e as { status: string }).status }) as never)
+  on('session.end', (_$, e) => ({ sessionId: (e as { sessionId: string }).sessionId }) as never)
+  on('session.id', () => ({ value: 'sess-a' }) as never)
+  on('agent.list', () => ({ value: [] }) as never)
+  on('env.get', () => ({ value: undefined }) as never)
   on('tool.register', () => ({ value: undefined }) as never)
   on('command.register', () => ({ value: undefined }) as never)
-  on('session.id', () => ({ value: 'sess-a' }) as never)
-  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
-  on('ui.render', ($, e) => {
-    const { Text } = $.ui.resolve(e)
-    return (<Text>engine band</Text>) as never
-  })
+  on('ui.status', () => ({ value: undefined }) as never)
+  on('fs.stat', (_$, e) => ({ value: { kind: unix((e as { path: string }).path) === '/act' ? 'dir' : 'file', size: 0, isLink: false } }) as never)
   const writes: { path: string; text: string }[] = []
-  // A hook that throws is set aside for the rest of a test, so a missing file reads as empty here.
-  on('fs.read', (_$, e) => ({ value: unix((e as { path: string }).path).endsWith('workbar/limit.json') ? flag.text ?? '' : '' }) as never)
   on('fs.write', (_$, e) => {
-    const w = { path: unix((e as { path: string }).path), text: (e as { text: string }).text }
-    writes.push(w)
-    if (w.path.endsWith('workbar/limit.json')) flag.text = w.text
+    writes.push({ path: unix((e as { path: string }).path), text: (e as { text: string }).text })
     return { value: undefined } as never
   })
-  on('fs.stat', (_$, e) => ({ value: { kind: unix((e as { path: string }).path) === options.dir ? 'dir' : 'file', size: 0, isLink: false } }) as never)
-  return { clock, writes }
-}
-const hitAt = (at: number, clearedAt = 0) => JSON.stringify({ hitAt: at, until: at + 3_600_000, clearedAt })
-
-test('a usage limit hit in another chat brings up Log in here too, and a login there clears it', async ($, on) => {
-  const flag: { text?: string } = {}
-  const { clock } = machine(on, flag)
   await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true } as never)
-  const ui = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'AbovePrompt', props: idle() } as never)
-  expect(await ui.find({ text: /engine band/ })).toBeDefined()
-  flag.text = hitAt(clock.now())
-  await clock.advance(5000)
-  expect(await ui.find({ key: 'login' })).toBeDefined()
-  expect(await ui.find({ text: /Usage limit reached in another chat/ })).toBeDefined()
-  flag.text = hitAt(clock.now() - 5000, clock.now())
-  await clock.advance(5000)
-  expect(await ui.find({ key: 'login' })).toBeUndefined()
+  await $.session.state({ status: 'busy' } as never)
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' } as never) // still mid-task
+  await $.session.state({ status: 'busy' } as never)
+  await $.session.state({ status: 'idle' } as never)
+  await $.session.end({ reason: 'other', sessionId: 'sess-a', resume: {} } as never)
+  expect(writes.every(w => w.path === '/act/sess-a.txt')).toBe(true)
+  // waiting on you is written as such: PowerSwitch may let the laptop sleep rather than wait in a bag
+  expect(writes.map(w => w.text.split(' ')[0])).toEqual(['busy', 'waiting', 'busy', 'idle'])
 })
 
-test('the chat that hits the limit tells every chat, and /login tells them it is over', async ($, on) => {
-  const flag: { text?: string } = {}
-  const { clock } = machine(on, flag)
+// ---- staying safe as Claude Code changes ----
+
+test('versions compare by number, and what cannot be read decides nothing', async () => {
+  expect(compareVersions('2.1.341', '2.1.341')).toBe(0)
+  expect(compareVersions('2.1.300', '2.1.341')).toBe(-1)
+  expect(compareVersions('2.1.1000', '2.1.341')).toBe(1)
+  expect(compareVersions('2.2.0-dev.20261211.t101500.sha1a2b3c4', '2.1.341')).toBe(1)
+  expect(compareVersions('', '2.1.341')).toBeNull()
+  expect(compareVersions(undefined, '2.1.341')).toBeNull()
+})
+
+test('a part is switched off only when it keeps failing, and old failures age out', async () => {
+  let t: number[] = []
+  for (let i = 0; i < BREAK_AFTER - 1; i++) t = recentFailures(t, i * 1000)
+  expect(isBroken(t)).toBe(false)
+  expect(isBroken(recentFailures(t, 5000))).toBe(true)
+  // the same number spread over more than the window never trips
+  let slow: number[] = []
+  for (let i = 0; i < 20; i++) slow = recentFailures(slow, i * 3 * 60_000)
+  expect(isBroken(slow)).toBe(false)
+  expect(errorText({ kind: 'timeout', budget: 5 })).toBe('took too long')
+  expect(errorText(new Error('boom'))).toBe('boom')
+  expect(withLogLine('a\nb\n', 'c', 2)).toBe('b\nc\n')
+})
+
+test('a compaction shows in the transcript as far fewer rows', async () => {
+  expect(looksCompacted(300, 3)).toBe(true)
+  expect(looksCompacted(300, 120)).toBe(true)
+  expect(looksCompacted(300, 290)).toBe(false)
+  expect(looksCompacted(0, 250)).toBe(false) // no count to compare: a long transcript is a big chat
+  expect(looksCompacted(0, 2)).toBe(true) // only a summary left
+})
+
+test('a /compact Claude Code never reports does not hold the next message (35 past chats)', { options: { band: 'always' } }, async ($, on) => {
+  engine(on)
+  bigChat(on, 464_000)
+  on('clock.after', () => ({ value: undefined }) as never)
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+  await $.turn.start({ text: 'long task', turnId: 'mc1' })
+  await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'mc1', reason: 'answer' } as never)
+  expect(await (await band($, idle())).find({ key: 'compact' })).toBeDefined() // 464k: Compact offered
+  rows = 3 // you ran /compact; nothing told workbar, and Claude Code still reports 464k
+  const r = await $.prompt.submit({ text: 'are we done for today then, self review please' } as never)
+  expect(r.drop).toBeUndefined()
+  const after = await band($, idle())
+  expect(await after.find({ key: 'compact' })).toBeUndefined()
+  expect(await after.find({ text: /Compacted at \d\d:\d\d · the size shows after the next reply/ })).toBeDefined()
+})
+
+test('a big chat that was not compacted is still held', async ($, on) => {
+  engine(on)
+  bigChat(on, 464_000)
+  on('clock.after', () => ({ value: undefined }) as never)
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+  await $.turn.start({ text: 'long task', turnId: 'mc2' })
+  await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'mc2', reason: 'answer' } as never)
+  rows = 302 // one more exchange, nothing compacted
+  const r = await $.prompt.submit({ text: 'next thing on the same page' } as never)
+  expect(String(r.drop)).toMatch(/chat is 464k/)
+})
+
+test('when the transcript cannot be read, nothing is held on a guess', async ($, on) => {
+  engine(on)
+  bigChat(on, 464_000, undefined, false)
+  on('session.messages', () => {
+    throw new Error('transcript unavailable')
+  })
+  on('clock.after', () => ({ value: undefined }) as never)
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+  await $.turn.start({ text: 'long task', turnId: 'mc3' })
+  await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'mc3', reason: 'answer' } as never)
+  const r = await $.prompt.submit({ text: 'next thing on the same page' } as never)
+  expect(r.drop).toBeUndefined()
+  expect(logs.some(l => /could not read the transcript/.test(l))).toBe(true)
+})
+
+test('between replies, a compaction clears the warning before you type', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  mock.store(on)
+  rows = 300
+  on('session.start', (_$, e) => ({ cwd: (e as { cwd: string }).cwd }) as never)
+  on('session.info', () => ({ value: {} }) as never)
+  on('session.version', () => ({ value: { version: '2.1.341' } }) as never)
+  on('process.hookEnv', () => ({ value: {} }) as never)
+  on('agent.list', () => ({ value: [] }) as never)
+  on('env.get', () => ({ value: undefined }) as never)
+  on('tool.register', () => ({ value: undefined }) as never)
+  on('command.register', () => ({ value: undefined }) as never)
+  on('ui.status', () => ({ value: undefined }) as never)
+  on('ui.toast', () => ({ value: undefined }) as never)
+  on('ui.log', () => ({ value: undefined }) as never)
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$, e) => ({ text: e.answer }))
+  on('session.usage', () => ({ value: { context: { tokens: 464_000, window: 1_000_000, percent: 46 }, rateLimits: [] } }) as never)
+  on('session.messages', (_$, e) => {
+    const all = transcript()
+    const last = (e as { last?: number }).last
+    return { value: last ? all.slice(-last) : all } as never
+  })
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true } as never)
+  await $.turn.start({ text: 'long task', turnId: 'mc4' })
+  await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'mc4', reason: 'answer' } as never)
+  expect(await (await band($, idle())).find({ key: 'compact' })).toBeDefined()
+  rows = 3
+  await clock.advance(6000)
+  const ui = await band($, idle())
+  expect(await ui.find({ key: 'compact' })).toBeUndefined()
+  expect(await ui.find({ text: /This chat was compacted/ })).toBeDefined()
+})
+
+test('on a Claude Code older than workbar needs, only holding pauses, and it says so plainly', async ($, on) => {
+  engine(on)
+  starts(on, {}, '2.1.300')
+  bigChat(on, 350_000)
+  on('clock.after', () => ({ value: undefined }) as never)
   on('prompt.submit', (_$, e) => ({ text: e.text }))
   await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true } as never)
-  await $.session.append({ message: { type: 'system', content: [{ type: 'text', text: 'Context limit reached · /compact or /clear to continue' }] } } as never)
-  expect(flag.text).toBeUndefined() // about this chat alone
-  await $.session.append({ message: { type: 'system', content: [{ type: 'text', text: 'Usage limit reached · resets 8pm' }] } } as never)
-  expect(JSON.parse(flag.text!)).toMatchObject({ hitAt: clock.now(), clearedAt: 0 })
-  await clock.advance(60_000)
-  await $.prompt.submit({ text: '/login', command: { name: 'login', args: '' } } as never)
-  expect(JSON.parse(flag.text!).clearedAt).toBe(clock.now())
+  expect(toasts.some(t => /this Claude Code is 2\.1\.300; workbar needs 2\.1\.341 or newer.*Run claude update/.test(t))).toBe(true)
+  await $.turn.start({ text: 'first task', turnId: 'v1' })
+  await $.tool.call({ tool: 'mcp__workbar__progress', steps: ['Read', 'Fix'], estimate_minutes: 4 } as never)
+  expect(await said(await band($))).toMatch(/Read/) // the progress bar still runs
+  await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'v1', reason: 'answer' } as never)
+  const r = await $.prompt.submit({ text: 'now a different job on the website header' } as never)
+  expect(r.drop).toBeUndefined()
 })
 
-type StepResult = { answer: string; stopReason: unknown }
-const step = async ($: { turn: { step: (e: never) => AsyncGenerator<unknown, unknown> } }, turnId: string): Promise<StepResult> => {
-  const it = $.turn.step({ turnId, index: 0, model: 'm', messageCount: 3 } as never)
-  for (;;) {
-    const r = await it.next()
-    if (r.done) return r.value as StepResult
-  }
-}
-const answering = (on: On, pick: string, sent: { n: number; asked: number }) => {
-  on('tool.call', (_$, e) => {
-    const a = e as unknown as { tool: string; questions?: { question: string }[] }
-    if (a.tool !== 'AskUserQuestion') return { result: 'ok' } as never
-    sent.asked++
-    return { result: { questions: a.questions, answers: { [a.questions?.[0]?.question ?? '']: pick } } } as never
-  })
-  on('turn.step', async function* (_$, e) {
-    sent.n++
-    return { turnId: e.turnId, index: e.index, answer: 'hi', toolUses: [], stopReason: 'end_turn', usage: null } as never
-  })
-}
-
-test('a request in a chat at the limit waits for you, then carries on by itself', async ($, on) => {
-  const flag: { text?: string } = {}
-  const { clock } = machine(on, flag)
-  const sent = { n: 0, asked: 0 }
-  answering(on, 'Continue', sent)
+test('on a newer Claude Code than tested, or one that gives no version, everything runs and nothing is said', async ($, on) => {
+  engine(on)
+  starts(on, {}, '2.1.399')
+  bigChat(on, 350_000)
+  on('clock.after', () => ({ value: undefined }) as never)
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
   await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true } as never)
-  await $.turn.start({ text: 'go on', turnId: 'p1' })
-  expect((await step($ as never, 'p1')).answer).toBe('hi') // no limit: straight through
-  expect(sent).toEqual({ n: 1, asked: 0 })
-  await clock.advance(1000)
-  flag.text = hitAt(clock.now())
-  await clock.advance(1000)
-  expect((await step($ as never, 'p1')).answer).toBe('hi')
-  expect(sent).toEqual({ n: 2, asked: 1 })
-  expect(JSON.parse(flag.text).clearedAt).toBe(clock.now()) // Continue lets the other chats go on too
+  expect(toasts).toEqual([])
+  await $.turn.start({ text: 'first task', turnId: 'v2' })
+  await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'v2', reason: 'answer' } as never)
+  const r = await $.prompt.submit({ text: 'now a different job on the website header' } as never)
+  expect(r.drop).toBeDefined() // holding still works
 })
 
-test('Stop at the limit ends the turn without sending the request', async ($, on) => {
-  const flag: { text?: string } = {}
-  const { clock } = machine(on, flag)
-  const sent = { n: 0, asked: 0 }
-  answering(on, 'Stop', sent)
-  let aborted = ''
-  on('turn.abort', (_$, e) => {
-    aborted = (e as { turnId: string }).turnId
+test('with no version to read, workbar runs as normal', async ($, on) => {
+  engine(on)
+  starts(on, {}, null)
+  bigChat(on, 350_000)
+  on('clock.after', () => ({ value: undefined }) as never)
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true } as never)
+  expect(toasts).toEqual([])
+  await $.turn.start({ text: 'first task', turnId: 'v3' })
+  await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'v3', reason: 'answer' } as never)
+  expect((await $.prompt.submit({ text: 'now a different job on the website header' } as never)).drop).toBeDefined()
+})
+
+test('a part that keeps failing switches off alone, says so once, and never blocks a message', async ($, on) => {
+  let boom = false
+  let t = 1_000_000
+  on('clock.now', () => {
+    if (boom) throw new Error('clock unavailable')
+    return { value: t }
+  })
+  const kept: Record<string, unknown> = {}
+  on('store.get', (_$, e) => ({ value: kept[(e as { key: string }).key] }) as never)
+  on('store.set', (_$, e) => {
+    kept[(e as { key: string }).key] = (e as { value: unknown }).value
     return { value: undefined } as never
   })
-  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true } as never)
-  flag.text = hitAt(clock.now())
-  await clock.advance(1000)
-  await $.turn.start({ text: 'go on', turnId: 'p2' })
-  expect((await step($ as never, 'p2')).stopReason).toBeNull()
-  expect(sent).toEqual({ n: 0, asked: 1 })
-  expect(aborted).toBe('p2')
+  on('ui.status', () => ({ value: undefined }) as never)
+  on('ui.log', () => ({ value: undefined }) as never)
+  const shown: string[] = []
+  on('ui.toast', (_$, e) => {
+    shown.push(String((e as { text?: string }).text))
+    return { value: undefined } as never
+  })
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$, e) => ({ text: e.answer }))
+  on('clock.after', () => ({ value: undefined }) as never)
+  on('prompt.submit', (_$, e) => ({ text: e.text }))
+  on('session.usage', () => ({ value: { context: { tokens: 350_000, window: 1_000_000, percent: 35 }, rateLimits: [] } }) as never)
+  rows = 300
+  on('session.messages', (_$, e) => {
+    const all = transcript()
+    const last = (e as { last?: number }).last
+    return { value: last ? all.slice(-last) : all } as never
+  })
+  await $.turn.start({ text: 'first task', turnId: 'b1' })
+  await $.turn.complete({ answer: 'done', durationMs: 1000, isAborted: false, turnId: 'b1', reason: 'answer' } as never)
+  const send = async (text: string, broken: boolean) => {
+    boom = broken
+    t += 1000
+    const r = await $.prompt.submit({ text } as never)
+    boom = false
+    return r
+  }
+  for (let i = 0; i < 4; i++) expect((await send(`failing ${i}`, true)).drop).toBeUndefined() // a failure lets the message through
+  expect((await send('a message for the big chat', false)).drop).toBeDefined() // 4 failures: still on
+  expect(shown.filter(s => /kept failing/.test(s))).toEqual([])
+  expect((await send('fifth failure', true)).drop).toBeUndefined()
+  expect(shown.filter(s => /Holding messages for a big or cold chat kept failing/.test(s))).toHaveLength(1)
+  expect(shown.find(s => /kept failing/.test(s))).toMatch(/the rest of workbar still runs.*\/reload-plugins/)
+  expect((await send('another message for the big chat', false)).drop).toBeUndefined() // off for this session
+  const pane = await $.ui.mount({ plugin: 'workbar', surface: 'terminal', component: 'Pane', requestId: 'workbar-tasks', props: { title: 'Workbar', isFocused: false, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} } } as never)
+  expect(await (pane as { find: (q: object) => Promise<unknown> }).find({ text: /Holding messages for a big or cold chat kept failing/ })).toBeDefined()
 })
 
-test('the activity marker is named after the session, so a reload never leaves a busy file behind', { options: { activityDir: '/act' } }, async ($, on) => {
-  const { writes } = machine(on, {}, { dir: '/act' })
-  on('session.end', (_$, e) => ({ sessionId: (e as { sessionId: string }).sessionId }) as never)
+// The activity file PowerSwitch reads, with a session started on a clock the test moves.
+const activitySession = (on: On) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  mock.store(on)
+  const unix = (p: string) => p.split(String.fromCharCode(92)).join('/').replace(/^[A-Za-z]:/, '')
+  const s = { clock, dirThere: true, writesFail: false, idFails: false, writes: [] as { path: string; text: string }[], shown: [] as string[] }
+  on('session.start', (_$, e) => ({ cwd: (e as { cwd: string }).cwd }) as never)
+  on('session.info', () => ({ value: {} }) as never)
+  on('session.version', () => ({ value: { version: '2.1.341' } }) as never)
+  on('process.hookEnv', () => ({ value: {} }) as never)
+  on('session.state', (_$, e) => ({ status: (e as { status: string }).status }) as never)
+  on('session.id', () => {
+    if (s.idFails) throw new Error('session id unavailable')
+    return { value: 'sess-b' } as never
+  })
+  on('agent.list', () => ({ value: [] }) as never)
+  on('env.get', () => ({ value: undefined }) as never)
+  on('tool.register', () => ({ value: undefined }) as never)
+  on('command.register', () => ({ value: undefined }) as never)
+  on('ui.status', () => ({ value: undefined }) as never)
+  on('ui.log', () => ({ value: undefined }) as never)
+  on('ui.toast', (_$, e) => {
+    s.shown.push(String((e as { text?: string }).text))
+    return { value: undefined } as never
+  })
+  on('fs.stat', (_$, e) => {
+    if (!s.dirThere || unix((e as { path: string }).path) !== '/act') throw new Error('ENOENT: no such file or directory')
+    return { value: { kind: 'dir', size: 0, isLink: false } } as never
+  })
+  on('fs.write', (_$, e) => {
+    if (s.writesFail) throw new Error('EACCES: permission denied')
+    s.writes.push({ path: unix((e as { path: string }).path), text: (e as { text: string }).text })
+    return { value: undefined } as never
+  })
+  return s
+}
+
+test('while Claude works the activity file is renewed every minute, so a crashed session reads as stale', { options: { activityDir: '/act' } }, async ($, on) => {
+  const s = activitySession(on)
   await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true } as never)
-  await $.turn.start({ text: 'go', turnId: 'm1' })
-  await $.session.end({ reason: 'other', sessionId: 'sess-a', resume: {} } as never)
-  const marks = writes.filter(w => w.path.startsWith('/act'))
-  expect(marks.map(w => w.path)).toEqual(['/act/sess-a.txt', '/act/sess-a.txt'])
-  expect(marks.map(w => w.text.split(' ')[0])).toEqual(['busy', 'idle'])
+  await $.session.state({ status: 'busy' } as never)
+  await s.clock.advance(30_000)
+  expect(s.writes).toHaveLength(1)
+  await s.clock.advance(31_000)
+  expect(s.writes.map(w => w.text.split(' ')[0])).toEqual(['busy', 'busy'])
+  expect(Number(s.writes[1]!.text.split(' ')[1])).toBeGreaterThan(Number(s.writes[0]!.text.split(' ')[1]))
+  await $.session.state({ status: 'idle' } as never)
+  await s.clock.advance(120_000)
+  expect(s.writes.map(w => w.text.split(' ')[0])).toEqual(['busy', 'busy', 'idle']) // idle is not renewed
+})
+
+test('a missing activity folder is said plainly, and found again once it is there', { options: { activityDir: '/act' } }, async ($, on) => {
+  const s = activitySession(on)
+  s.dirThere = false
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true } as never)
+  expect(s.shown.filter(t => /activity folder \/act is not there, so PowerSwitch cannot see when Claude is working/.test(t))).toHaveLength(1)
+  await $.session.state({ status: 'busy' } as never)
+  expect(s.writes).toHaveLength(0)
+  s.dirThere = true
+  await s.clock.advance(5 * 60_000 + 2000)
+  await $.session.state({ status: 'idle' } as never)
+  expect(s.writes.map(w => w.text.split(' ')[0])).toEqual(['idle'])
+  expect(s.shown).toHaveLength(1) // said once
+})
+
+test('activity files that cannot be written switch off with a plain line; workbar runs on', { options: { activityDir: '/act' } }, async ($, on) => {
+  const s = activitySession(on)
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true } as never)
+  s.idFails = true // a write that cannot happen (the test kit keeps its own files beneath fs.write)
+  for (let i = 0; i < 6; i++) {
+    await $.session.state({ status: 'busy' } as never)
+    await $.session.state({ status: 'idle' } as never)
+  }
+  expect(s.shown.filter(t => /Activity files for your scripts \(PowerSwitch\) kept failing/.test(t))).toHaveLength(1)
+  s.idFails = false
+  await $.session.state({ status: 'busy' } as never)
+  expect(s.writes).toHaveLength(0) // off for this session
 })
