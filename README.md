@@ -13,13 +13,7 @@ A small mod for Claude Code that draws inside Claude Code's own spinner, agent l
 
 </div>
 
-```
-✻ Step 3/5: Fix the band… (2m 10s · ↓ 4.1k tokens)
-
-  Step 3 of 5 ━━━━━━────────── 40% · ~4m left · ≈15:32
-  ✓ Read code   ✓ Find cause   ▶ Fix the band   ○ Tests   ○ Publish
-  ⎿ npm test · 45s · usually ~2m 10s
-```
+![Example of workbar in a terminal: step 3 of 5, 40% done, about 4 minutes left, with every step named and the running command's usual time](.github/media/workbar.png)
 
 ```
 /plugin install workbar --marketplace OskarasM/workbar
@@ -53,19 +47,16 @@ chat 312k ━━━━━━━━━━  cache ✓ 41m  5h 72% full ≈16:10
 
 | | What you get |
 |---|---|
-| **Progress bar** | A light one-line bar in the terminal (Claude Code's own bar in the desktop app) with steps, % done, time left and a finish time for any task of more than a few steps, and the current step in the spinner. When Claude's last report is a few minutes old, the bar says so ("report 4m old") rather than pretending. An unfinished plan carries into your next message. |
-| **Honest estimates** | Models guess how long a *person* would take, about 3x too long in the author's own history. workbar learns from your finished tasks how long Claude really takes (median of the last 20), leaves out time spent waiting on you, and blends in the real pace as steps finish. |
-| **Speed-aware** | Model time and local commands are counted apart. A short benchmark spots a machine running slower than usual, Claude's reply pace is compared with its usual, and only the part each affects is stretched. Test and build runs are remembered per project, so the bar knows `npm test` usually takes 2 minutes here. |
-| **Never stuck, never blank** | Whether Claude is working, waiting or idle comes from Claude Code itself, so a reload or an interrupted run never leaves the bar stuck. With no progress bar showing, the band says why: thinking, a quick task, no plan yet, or the progress tool not loaded (with the fix). |
-| **Subagents** | Each agent's row in Claude Code's agent list shows its step and tools. `/workbar` adds model, effort, tokens, cost, recent actions and a token trend for each. |
-| **Chat health** | Chat size, the prompt cache as Claude Code reports it (with the cause of the last miss), and usage windows past 50% with the time they fill at this pace. |
-| **Compact or Hand off** | One press, when the chat is big or the cache has gone cold. A running compaction shows its time, and one that cannot run says why. |
-| **Message hold** | A message into a huge or cold chat is held once with those two options. Press Enter again to send it anyway. Before holding, workbar checks the chat itself, so a compaction Claude Code did not report never blocks you. |
-| **Alerts** | A pop-up when an approval has waited 10 s, a question has waited 15 s, or a run of 2 minutes or more finishes. |
-| **Loop warning** | Three failed tool calls in a row warn you that Claude may be going in circles. |
-| **Chrome reconnect** | When the Claude in Chrome extension drops, workbar shows how to reconnect and tells Claude to wait instead of giving up on the browser step. |
-| **Status line** | What needs you right now (a question, a held message, a big or cold chat) in Claude Code's status line. Progress shows there too when the band is off. |
-| **Stays safe as Claude Code changes** | Runs on Claude Code versions newer than tested. A part that keeps failing switches itself off for that session, alone, with one plain line saying so; the rest keeps running. Problems go to a short log (path in `/workbar`). |
+| **Progress** | Steps, % done, time left and a finish time for any task of more than a few steps. An unfinished plan carries into your next message, and an old report is marked as old. |
+| **Honest estimates** | Models guess how long a *person* would take, about 3x too long in the author's own history. workbar learns from your last 20 finished tasks, leaves out time spent waiting on you, and allows for a slow machine or slow replies. It remembers how long your tests and builds usually take. |
+| **Subagents** | Each agent's row shows its step and tools. `/workbar` adds model, tokens, cost and recent actions. |
+| **Chat health** | Chat size, the prompt cache, and usage windows past 50% with the time they fill at this pace. |
+| **Compact or Hand off** | One press, when the chat is big or the cache has gone cold. A message into such a chat is held once with those two options; press Enter again to send it anyway. |
+| **Alerts** | A pop-up when an approval has waited 10 s, a question has waited 15 s, or a run of 2 minutes or more finishes. Three failed tool calls in a row warn you that Claude may be going in circles. |
+| **Never stuck, never blank** | The state comes from Claude Code itself, so a reload or an interrupted run never leaves the bar stuck. With no plan to show, it says why. |
+| **Fails safely** | A part that keeps failing switches itself off for that session, with one plain line saying so, and the rest keeps running. Problems go to a short log (path in `/workbar`). |
+
+When the Claude in Chrome extension drops, workbar also shows how to reconnect and tells Claude to wait instead of giving up on the browser step.
 
 Two commands: `/workbar` opens a pane with everything in full (every step with its time, a likely range, where the time went, machine and API speed, known commands, every agent in detail, the session's cost, cache and limits). `/handoff` writes a handoff and starts a fresh chat with it.
 
