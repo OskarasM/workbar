@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fix: a chat started with `/clear`, `/branch` or `/resume` while a background agent kept Claude busy was never marked busy in its activity file. workbar now checks every 5 seconds what Claude Code says the session is doing and which chat it is in, so the new chat is marked and renewed, and the old one is closed.
+
 ## 0.6.0 (2026-12-11)
 
 Part of Claude Code itself, a bar that never gets stuck, and time left that knows how fast your machine is today. Needs Claude Code 2.1.341.

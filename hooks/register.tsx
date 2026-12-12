@@ -245,8 +245,10 @@ let isWindows = false
 let hasActivityDir = false
 let project = '' // the session folder's name: commands are remembered per project
 let errStreak = { tool: '', count: 0 }
-let lastMark = ''
+let lastMark: Mark | '' = ''
 let lastMarkAt = 0
+let markedId = '' // the session whose file lastMark describes
+let endedId = '' // a session that has ended: its file stays idle
 let activityCheckedAt = 0
 let waitSeq = 0 // which wait an alert timer belongs to
 // Model request paces this session, per model, saved into the store when a turn ends.
@@ -264,13 +266,30 @@ async function markActivity($: EngineInterface, state: Mark, sessionId?: string)
   const at = await $.clock.now()
   if (state === lastMark && !(state === 'busy' && at - lastMarkAt >= HEARTBEAT_MS)) return
   try {
-    const id = (sessionId ?? (await $.session.id())).replace(/[^\w.-]/g, '_')
-    await $.fs.write(`${opts.activityDir.replace(/[\\/]+$/, '')}/${id}.txt`, `${state} ${at}`)
+    const id = sessionId ?? (await $.session.id())
+    await $.fs.write(`${opts.activityDir.replace(/[\\/]+$/, '')}/${id.replace(/[^\w.-]/g, '_')}.txt`, `${state} ${at}`)
     lastMark = state
     lastMarkAt = at
+    markedId = id
   } catch (err) {
     await failed($, 'activity', err)
   }
+}
+
+// Run every few seconds: the file says what Claude Code says it is doing, under the id it has now.
+// /clear, /branch and /resume go on under a new id, and session.state stays quiet when the session is
+// busy on both sides of that (a background agent), so events alone would leave the new chat unmarked.
+async function keepActivity($: EngineInterface) {
+  if (!hasActivityDir || isOff('activity')) return
+  const id = await $.session.id().catch(() => '')
+  if (!id || id === endedId) return
+  if (markedId && id !== markedId) {
+    if (lastMark !== 'idle') await markActivity($, 'idle', markedId)
+    lastMark = ''
+    markedId = id
+  }
+  const doing = (await $.session.info().catch(() => null))?.state?.status ?? lastMark
+  if (doing && !(doing === 'idle' && !lastMark)) await markActivity($, doing)
 }
 
 // Is the activity folder there? Checked at start and, while it is missing, every few minutes after.
@@ -869,7 +888,8 @@ export const register: Register = (on, options) => {
       let n = 0
       const onTick = async () => {
         n = (n + 1) % 1_000_000
-        if (lastMark === 'busy') await markActivity($, 'busy') // renews the time once a minute
+        // Every 5 s, and on the second a busy file is due: PowerSwitch counts renewals 59-70 s apart.
+        if (n % 5 === 0 || (lastMark === 'busy' && (await $.clock.now()) - lastMarkAt >= HEARTBEAT_MS)) await keepActivity($)
         const l = await read($, live)
         const busy = l.isWorking || ((await read($, health)).compactStartedAt ?? 0) > 0
         if (!busy && n % 5 !== 0) return
@@ -921,6 +941,7 @@ export const register: Register = (on, options) => {
         await update($, asking, () => null)
       }
     }
+    endedId = '' // whatever session this is, it is running (a resume can come back to one that ended)
     // Waiting on you is not working: PowerSwitch may let the laptop sleep rather than wait in a bag.
     await markActivity($, e.status === 'idle' ? 'idle' : e.status === 'waiting' ? 'waiting' : 'busy')
     await syncStatus($)
@@ -933,6 +954,7 @@ export const register: Register = (on, options) => {
   on('session.end', async ($, e, next) => {
     lastMark = lastMark === 'idle' ? lastMark : '' // always leave this session's file saying idle
     await markActivity($, 'idle', e.sessionId)
+    endedId = e.sessionId
     await savePaces($)
     if (e.reason === 'clear') {
       await update($, health, () => EMPTY_HEALTH)

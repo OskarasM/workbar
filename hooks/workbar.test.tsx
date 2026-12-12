@@ -1109,16 +1109,17 @@ const activitySession = (on: On) => {
   const clock = mock.clock(on, { now: 1_000_000 })
   mock.store(on)
   const unix = (p: string) => p.split(String.fromCharCode(92)).join('/').replace(/^[A-Za-z]:/, '')
-  const s = { clock, dirThere: true, writesFail: false, idFails: false, writes: [] as { path: string; text: string }[], shown: [] as string[] }
+  const s = { clock, dirThere: true, writesFail: false, idFails: false, id: 'sess-b', doing: undefined as string | undefined, writes: [] as { path: string; text: string }[], shown: [] as string[] }
   on('session.start', (_$, e) => ({ cwd: (e as { cwd: string }).cwd }) as never)
-  on('session.info', () => ({ value: {} }) as never)
+  on('session.info', () => ({ value: s.doing ? { state: { status: s.doing } } : {} }) as never)
   on('session.version', () => ({ value: { version: '2.1.341' } }) as never)
   on('process.hookEnv', () => ({ value: {} }) as never)
   on('session.state', (_$, e) => ({ status: (e as { status: string }).status }) as never)
   on('session.id', () => {
     if (s.idFails) throw new Error('session id unavailable')
-    return { value: 'sess-b' } as never
+    return { value: s.id } as never
   })
+  on('session.end', (_$, e) => ({ sessionId: (e as { sessionId: string }).sessionId }) as never)
   on('agent.list', () => ({ value: [] }) as never)
   on('env.get', () => ({ value: undefined }) as never)
   on('tool.register', () => ({ value: undefined }) as never)
@@ -1153,6 +1154,63 @@ test('while Claude works the activity file is renewed every minute, so a crashed
   await $.session.state({ status: 'idle' } as never)
   await s.clock.advance(120_000)
   expect(s.writes.map(w => w.text.split(' ')[0])).toEqual(['busy', 'busy', 'idle']) // idle is not renewed
+})
+
+// /clear and /branch end the conversation and go on under a new id, with no session.start.
+type Activity = ReturnType<typeof activitySession>
+const marks = (s: Activity, id: string) => s.writes.filter(w => w.path === `/act/${id}.txt`).map(w => w.text.split(' ')[0])
+
+for (const [command, reason] of [['/clear', 'clear'], ['/branch', 'resume']] as const) {
+  test(`after ${command} the new chat is marked busy and renewed every minute`, { options: { activityDir: '/act' } }, async ($, on) => {
+    const s = activitySession(on)
+    await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true } as never)
+    await $.session.state({ status: 'busy' } as never)
+    await $.session.state({ status: 'idle' } as never)
+    await $.session.end({ reason, sessionId: s.id, resume: {} } as never)
+    s.id = 'sess-c'
+    await $.session.state({ status: 'busy' } as never)
+    await s.clock.advance(125_000)
+    expect(marks(s, 'sess-c')).toEqual(['busy', 'busy', 'busy'])
+    const times = s.writes.slice(-3).map(w => Number(w.text.split(' ')[1]))
+    for (const gap of [times[1]! - times[0]!, times[2]! - times[1]!]) {
+      expect(gap).toBeGreaterThanOrEqual(59_000) // the window PowerSwitch counts as a renewal
+      expect(gap).toBeLessThanOrEqual(70_000)
+    }
+    expect(marks(s, 'sess-b').at(-1)).toBe('idle')
+  })
+
+  test(`${command} while a background agent keeps Claude busy still marks the new chat busy`, { options: { activityDir: '/act' } }, async ($, on) => {
+    const s = activitySession(on)
+    await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true } as never)
+    s.doing = 'busy'
+    await $.session.state({ status: 'busy' } as never)
+    await $.session.end({ reason, sessionId: s.id, resume: {} } as never)
+    s.id = 'sess-c' // busy before and after, so Claude Code reports no change
+    await s.clock.advance(130_000)
+    expect(marks(s, 'sess-b')).toEqual(['busy', 'idle'])
+    expect(marks(s, 'sess-c')).toEqual(['busy', 'busy', 'busy'])
+  })
+}
+
+test('a chat swapped with no end reported closes its old file and renews the new one', { options: { activityDir: '/act' } }, async ($, on) => {
+  const s = activitySession(on)
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true } as never)
+  s.doing = 'busy'
+  await $.session.state({ status: 'busy' } as never)
+  s.id = 'sess-c'
+  await s.clock.advance(70_000)
+  expect(marks(s, 'sess-b')).toEqual(['busy', 'idle'])
+  expect(marks(s, 'sess-c')).toEqual(['busy', 'busy'])
+})
+
+test('a session that has ended is never marked busy again', { options: { activityDir: '/act' } }, async ($, on) => {
+  const s = activitySession(on)
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true } as never)
+  s.doing = 'busy'
+  await $.session.state({ status: 'busy' } as never)
+  await $.session.end({ reason: 'prompt_input_exit', sessionId: s.id, resume: {} } as never)
+  await s.clock.advance(125_000)
+  expect(marks(s, 'sess-b')).toEqual(['busy', 'idle'])
 })
 
 test('a missing activity folder is said plainly, and found again once it is there', { options: { activityDir: '/act' } }, async ($, on) => {
